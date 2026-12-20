@@ -48,6 +48,18 @@ static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE ("sink",
 static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_SRC, GST_PAD_ALWAYS, GST_STATIC_CAPS (GST_RGA_CAPS));
 
+#define FIT_CANVAS ", width=(int)[68,4096,2], height=(int)[68,4096,2]" \
+    ", pixel-aspect-ratio=(fraction)1/1"
+#define FIT_FORMATS ", format=(string){ NV12, BGRA }" FIT_CANVAS
+#if GST_CHECK_VERSION(1, 24, 0)
+#define FIT_DRM "; video/x-raw(memory:DMABuf), format=DMA_DRM," \
+    " drm-format=(string){ NV12, AR24 }" FIT_CANVAS
+#else
+#define FIT_DRM ""
+#endif
+static GstStaticCaps fit_caps = GST_STATIC_CAPS (
+    "video/x-raw(memory:DMABuf)" FIT_FORMATS "; video/x-raw" FIT_FORMATS FIT_DRM);
+
 typedef enum
 {
   GST_RGA_MEMORY_SYSTEM,
@@ -108,6 +120,7 @@ struct _GstRgaConvert
   GstMppRgaBackend *backend;
   GstAllocator *allocator;
   GstRgaRotation rotation;
+  gboolean fit;
   gboolean hflip;
   gboolean vflip;
   guint core_mask;
@@ -159,6 +172,7 @@ enum
   PROP_INTERPOLATION,
   PROP_CSC_FALLBACK_FRAMES,
   PROP_ASYNC_DEPTH,
+  PROP_FIT,
 };
 
 static GType
@@ -729,6 +743,36 @@ gst_rga_convert_copy_caps_field (GstStructure * output,
     gst_structure_set_value (output, field, value);
 }
 
+static gboolean
+gst_rga_convert_fit_enabled (GstBaseTransform * transform)
+{
+  GstRgaConvert *self = GST_RGA_CONVERT (transform);
+  gboolean fit;
+
+  g_mutex_lock (&self->lock);
+  fit = self->fit;
+  g_mutex_unlock (&self->lock);
+  return fit;
+}
+
+static GstCaps *
+gst_rga_convert_fit_caps (GstCaps * caps)
+{
+  g_autoptr (GstCaps) allowed = gst_static_caps_get (&fit_caps);
+
+  return gst_caps_intersect_full (caps, allowed, GST_CAPS_INTERSECT_FIRST);
+}
+
+static gboolean
+gst_rga_convert_valid_par (const GstStructure * structure)
+{
+  gint p, q;
+
+  return !gst_structure_has_field (structure, "pixel-aspect-ratio") ||
+      (gst_structure_get_fraction (structure, "pixel-aspect-ratio", &p, &q) &&
+      p > 0 && q > 0);
+}
+
 static GstCaps *
 gst_rga_convert_transform_caps (GstBaseTransform * transform,
     GstPadDirection direction, GstCaps * caps, GstCaps * filter)
@@ -738,9 +782,15 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
       GST_BASE_TRANSFORM_SINK_PAD (transform);
   GstCaps *templates = gst_pad_get_pad_template_caps (other_pad);
   GstCaps *result = gst_caps_new_empty ();
+  gboolean fit = gst_rga_convert_fit_enabled (transform);
+  g_autoptr (GstCaps) restricted = NULL;
   guint input_index;
   guint pass;
 
+  if (fit && direction == GST_PAD_SRC) {
+    restricted = gst_rga_convert_fit_caps (caps);
+    caps = restricted;
+  }
   for (pass = 0; pass < 2; pass++) {
     for (input_index = 0; input_index < gst_caps_get_size (caps);
         input_index++) {
@@ -749,6 +799,10 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
           input_index);
       guint template_index;
 
+      if (fit && direction == GST_PAD_SINK &&
+          gst_structure_has_field_typed (input, "pixel-aspect-ratio",
+              GST_TYPE_FRACTION) && !gst_rga_convert_valid_par (input))
+        continue;
       for (template_index = 0;
           template_index < gst_caps_get_size (templates); template_index++) {
         GstRgaMemoryKind template_kind = gst_rga_convert_memory_kind (templates,
@@ -761,8 +815,9 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
         output = gst_structure_copy (gst_caps_get_structure (templates,
                 template_index));
         gst_rga_convert_copy_caps_field (output, input, "framerate");
-        gst_rga_convert_copy_caps_field (output, input,
-            "pixel-aspect-ratio");
+        if (!fit)
+          gst_rga_convert_copy_caps_field (output, input,
+              "pixel-aspect-ratio");
         features = gst_caps_features_copy (gst_caps_get_features (templates,
                 template_index));
         if (pass == 0 && gst_structure_has_field (input, "colorimetry")) {
@@ -787,6 +842,12 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
   }
   gst_caps_unref (templates);
 
+  /* Restrict the identity alternative too, after it has copied the format. */
+  if (fit && direction == GST_PAD_SINK) {
+    GstCaps *intersection = gst_rga_convert_fit_caps (result);
+    gst_caps_unref (result);
+    result = intersection;
+  }
   if (filter) {
     GstCaps *intersection = gst_caps_intersect_full (filter, result,
         GST_CAPS_INTERSECT_FIRST);
@@ -814,6 +875,13 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
   guint width;
   guint height;
 
+  if (direction == GST_PAD_SINK && gst_rga_convert_fit_enabled (transform)) {
+    GstCaps *restricted = gst_rga_convert_fit_caps (othercaps);
+    gst_caps_unref (othercaps);
+    if (gst_caps_is_empty (restricted))
+      return restricted;
+    othercaps = restricted;
+  }
   othercaps = gst_caps_truncate (othercaps);
   othercaps = gst_caps_make_writable (othercaps);
   output = gst_caps_get_structure (othercaps, 0);
@@ -894,6 +962,15 @@ gst_rga_convert_set_caps (GstBaseTransform * transform, GstCaps * input_caps,
   GstVideoInfo output_info;
   GstRgaMemoryKind input_memory;
   GstRgaMemoryKind output_memory;
+
+  if (gst_rga_convert_fit_enabled (transform)) {
+    g_autoptr (GstCaps) allowed = gst_static_caps_get (&fit_caps);
+
+    if (!gst_caps_is_fixed (input_caps) || !gst_caps_is_fixed (output_caps) ||
+        !gst_rga_convert_valid_par (gst_caps_get_structure (input_caps, 0)) ||
+        !gst_caps_can_intersect (output_caps, allowed))
+      return FALSE;
+  }
 
   if (!gst_rga_convert_info_from_caps (input_caps, &input_info,
           &input_memory) ||
@@ -1689,6 +1766,40 @@ gst_rga_convert_query (GstBaseTransform * transform, GstPadDirection direction,
   return TRUE;
 }
 
+/* Round the ideal dimension n/d to even, absorbing sub-two-pixel gaps. */
+static guint
+gst_rga_convert_fit_axis (guint length, __uint128_t n, __uint128_t d)
+{
+  return length * d - n < 2 * d ? length : 2 * ((n + d) / (2 * d));
+}
+
+static gboolean
+gst_rga_convert_fit_picture (GstMppRgaIm2dRequest * request,
+    const GstVideoInfo * input, GstRgaRotation rotation, guint cw, guint ch,
+    guint width, guint height)
+{
+  __uint128_t a = (__uint128_t) cw * GST_VIDEO_INFO_PAR_N (input);
+  __uint128_t b = (__uint128_t) ch * GST_VIDEO_INFO_PAR_D (input);
+  guint w = width, h = height;
+
+  if (!a || !b)
+    return FALSE;
+  if (rotation == GST_RGA_ROTATION_90 || rotation == GST_RGA_ROTATION_270) {
+    __uint128_t swap = a;
+    a = b;
+    b = swap;
+  }
+  if (a * height <= b * width)
+    w = gst_rga_convert_fit_axis (width, height * a, b);
+  else
+    h = gst_rga_convert_fit_axis (height, width * b, a);
+  request->dst_x = 2 * ((width - w) / 4);
+  request->dst_y = 2 * ((height - h) / 4);
+  request->dst_rect_width = w;
+  request->dst_rect_height = h;
+  return w && h;
+}
+
 static GstFlowReturn
 gst_rga_convert_transform (GstBaseTransform * transform, GstBuffer * input,
     GstBuffer * output)
@@ -1709,6 +1820,7 @@ gst_rga_convert_transform (GstBaseTransform * transform, GstBuffer * input,
   GstBuffer *rga_input = input;
   GstBuffer *rga_output = output;
   GstRgaRotation rotation;
+  gboolean fit;
   gboolean hflip;
   gboolean vflip;
   guint core_mask;
@@ -1739,6 +1851,7 @@ gst_rga_convert_transform (GstBaseTransform * transform, GstBuffer * input,
   output_info = self->out_info;
   backend = self->backend;
   rotation = self->rotation;
+  fit = self->fit;
   hflip = self->hflip;
   vflip = self->vflip;
   core_mask = self->core_mask;
@@ -1767,6 +1880,28 @@ gst_rga_convert_transform (GstBaseTransform * transform, GstBuffer * input,
   if (!gst_rga_convert_crop_valid (&input_layout, crop_x, crop_y,
           effective_crop_w, effective_crop_h, &reason))
     return gst_rga_convert_not_negotiated (self, reason, TRUE);
+
+  request.dst_rect_width = output_layout.width;
+  request.dst_rect_height = output_layout.height;
+  if (fit) {
+    if (!gst_rga_convert_fit_picture (&request, &input_info, rotation,
+            effective_crop_w, effective_crop_h, output_layout.width,
+            output_layout.height))
+      return gst_rga_convert_not_negotiated (self, "empty fitted picture", TRUE);
+
+    /* Never publish unpainted pixels from a reused pool buffer. */
+    if (request.dst_rect_width != GST_VIDEO_INFO_WIDTH (&output_info) ||
+        request.dst_rect_height != GST_VIDEO_INFO_HEIGHT (&output_info)) {
+      gst_mpp_conversion_stats_dropped (gst_mpp_conversion_stats_get
+          (G_OBJECT (self)));
+      GST_ELEMENT_ERROR_WITH_DETAILS (self, CORE, NEGOTIATION,
+          ("Fitted picture requires black bars"), (NULL),
+          ("x", G_TYPE_INT, request.dst_x, "y", G_TYPE_INT, request.dst_y,
+              "width", G_TYPE_INT, request.dst_rect_width,
+              "height", G_TYPE_INT, request.dst_rect_height, NULL));
+      return GST_FLOW_NOT_NEGOTIATED;
+    }
+  }
 
   allow_cpu_copy = gst_mpp_cpu_copy_allowed ();
   if (!gst_rga_convert_get_dmabuf_fd (input, &input_fd, &reason)) {
@@ -1825,8 +1960,6 @@ gst_rga_convert_transform (GstBaseTransform * transform, GstBuffer * input,
   request.src_y = crop_y;
   request.src_rect_width = effective_crop_w;
   request.src_rect_height = effective_crop_h;
-  request.dst_rect_width = output_layout.width;
-  request.dst_rect_height = output_layout.height;
   request.usage = gst_rga_convert_usage (rotation, hflip, vflip);
   request.core_mask = core_mask;
   request.priority = priority;
@@ -1955,6 +2088,21 @@ gst_rga_convert_set_property (GObject * object, guint prop_id,
   gboolean reconfigure = FALSE;
   gboolean latency_changed = FALSE;
 
+  if (prop_id == PROP_FIT) {
+    GST_OBJECT_LOCK (self);
+    if (GST_STATE (self) <= GST_STATE_READY &&
+        GST_STATE_PENDING (self) <= GST_STATE_READY) {
+      g_mutex_lock (&self->lock);
+      reconfigure = self->fit != g_value_get_boolean (value);
+      self->fit = g_value_get_boolean (value);
+      g_mutex_unlock (&self->lock);
+    }
+    GST_OBJECT_UNLOCK (self);
+    if (reconfigure)
+      gst_base_transform_reconfigure_src (GST_BASE_TRANSFORM (self));
+    return;
+  }
+
   g_mutex_lock (&self->lock);
   switch (prop_id) {
     case PROP_INTERPOLATION:
@@ -2040,6 +2188,9 @@ gst_rga_convert_get_property (GObject * object, guint prop_id, GValue * value,
 
   g_mutex_lock (&self->lock);
   switch (prop_id) {
+    case PROP_FIT:
+      g_value_set_boolean (value, self->fit);
+      break;
     case PROP_ASYNC_DEPTH:
       g_value_set_uint (value, self->async_depth);
       break;
@@ -2195,6 +2346,10 @@ gst_rga_convert_class_init (GstRgaConvertClass * klass)
   element_class->change_state = GST_DEBUG_FUNCPTR
       (gst_rga_convert_change_state);
 
+  g_object_class_install_property (gobject_class, PROP_FIT,
+      g_param_spec_boolean ("fit", "Fit", "Preserve display aspect ratio "
+          "inside a square-pixel NV12 or BGRA frame", FALSE,
+          G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY | G_PARAM_STATIC_STRINGS));
   g_object_class_install_property (gobject_class, PROP_INTERPOLATION,
       g_param_spec_enum ("interpolation", "Interpolation",
           "RGA scaling interpolation (older runtimes use the library default)",
