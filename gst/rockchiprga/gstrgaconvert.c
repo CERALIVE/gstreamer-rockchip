@@ -1599,7 +1599,7 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
   GstBaseTransformClass *parent = GST_BASE_TRANSFORM_CLASS (parent_class);
   GstBuffer *output = NULL;
   GstFlowReturn ret;
-  gboolean enabled;
+  gboolean enabled, prepared;
 
   gst_rga_convert_reap (self, FALSE);
   ret = parent->submit_input_buffer (transform, is_discont, input);
@@ -1630,7 +1630,8 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
   self->custom_output = TRUE;
   g_mutex_unlock (&self->lock);
   ret = parent->prepare_output_buffer (transform, input, &output);
-  if (ret == GST_FLOW_OK && output) {
+  prepared = ret == GST_FLOW_OK;
+  if (prepared && output) {
     ret = gst_rga_convert_transform (transform, input, output);
     if (ret == GST_FLOW_OK) {
       g_mutex_lock (&self->lock);
@@ -1638,16 +1639,18 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
         self->pending = gst_rga_frame_new (NULL, gst_buffer_ref (output), -1);
       }
       g_mutex_unlock (&self->lock);
-    } else {
-      /* A failed bar never reaches generate_output. Leave the previous
-       * completed frame available for the next submission or EOS. */
-      g_mutex_lock (&self->lock);
-      if (self->fit && !self->pending) {
-        self->pending = self->ready;
-        self->ready = NULL;
-      }
-      g_mutex_unlock (&self->lock);
     }
+  }
+  if (ret != GST_FLOW_OK) {
+    /* Neither a refused output buffer nor a failed bar reaches
+     * generate_output. Leave the previous completed frame available for the
+     * next submission or EOS. */
+    g_mutex_lock (&self->lock);
+    if ((self->fit || !prepared) && !self->pending) {
+      self->pending = self->ready;
+      self->ready = NULL;
+    }
+    g_mutex_unlock (&self->lock);
   }
   gst_clear_buffer (&output);
   gst_buffer_unref (input);

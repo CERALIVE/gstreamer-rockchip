@@ -4281,6 +4281,276 @@ GST_START_TEST (test_fit_off_preserves_ready_frame_on_async_error)
 }
 GST_END_TEST;
 
+/* Depth one over identical DMA-BUF caps. The output pool is built on the
+ * test allocator, so a test can make it refuse a buffer. */
+static GstHarness *
+refusal_harness (TestConvert * test, TestDmaAllocator * alloc, gboolean fit)
+{
+  const gchar *caps = "video/x-raw(memory:DMABuf),format=NV12,width=320,"
+      "height=320,framerate=30/1";
+  GstHarness *h;
+
+  gst_object_ref_sink (test->convert);
+  g_object_set (test->convert, "fit", fit, "async-depth", 1, NULL);
+  h = gst_harness_new_with_element (GST_ELEMENT (test->convert), "sink", "src");
+  gst_harness_set_propose_allocator (h, gst_object_ref (alloc), NULL);
+  gst_harness_set_caps_str (h, caps, caps);
+  return h;
+}
+
+static GstFlowReturn
+push_second (GstHarness * h, guint second, GstBuffer ** kept)
+{
+  GstBuffer *in = new_nv12_buffer (TRUE, 320, 320, 320, 320);
+
+  GST_BUFFER_PTS (in) = second * GST_SECOND;
+  if (kept)
+    *kept = gst_buffer_ref (in);
+  return gst_harness_push (h, in);
+}
+
+/* Take every free output buffer, then refuse the pool's size, so the next
+ * input cannot get an output until recover_output(). */
+static guint
+refuse_output (GstHarness * h, TestDmaAllocator * alloc, GstBuffer ** held)
+{
+  GstBufferPoolAcquireParams params = {
+    .flags = GST_BUFFER_POOL_ACQUIRE_FLAG_DONTWAIT };
+  GstBufferPool *pool =
+      gst_base_transform_get_buffer_pool (GST_BASE_TRANSFORM (h->element));
+  GstStructure *config;
+  GstFlowReturn flow;
+  guint size, n = 0;
+
+  fail_unless (pool != NULL);
+  config = gst_buffer_pool_get_config (pool);
+  fail_unless (gst_buffer_pool_config_get_params (config, NULL, &size, NULL,
+          NULL));
+  gst_structure_free (config);
+  alloc->refuse_size = size;
+  while ((flow = gst_buffer_pool_acquire_buffer (pool, &held[n], &params)) ==
+      GST_FLOW_OK)
+    fail_unless (++n < 2);
+  fail_unless_equals_int (flow, GST_FLOW_ERROR);
+  gst_object_unref (pool);
+  return n;
+}
+
+static void
+recover_output (TestDmaAllocator * alloc, GstBuffer ** held, guint n)
+{
+  alloc->refuse_size = 0;
+  for (guint i = 0; i < n; i++)
+    gst_buffer_unref (held[i]);
+}
+
+static void
+pull_seconds (GstHarness * h, const guint * seconds, guint n)
+{
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), n);
+  for (guint i = 0; i < n; i++) {
+    GstBuffer *out = gst_harness_pull (h);
+
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (out), seconds[i] * GST_SECOND);
+    gst_buffer_unref (out);
+  }
+}
+
+GST_START_TEST (test_fit_output_pool_refusal)
+{
+  /* Downstream holds output 0 and frame 1 waits, so input 2 needs a new
+   * pool buffer and is refused. Frame 1 must come out once the pool
+   * recovers, ahead of input 3. */
+  const gboolean fit_modes[] = { TRUE, FALSE };
+
+  for (guint m = 0; m < G_N_ELEMENTS (fit_modes); m++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    GstHarness *h = refusal_harness (&test, alloc, fit_modes[m]);
+    GstBuffer *held[2] = { NULL, NULL }, *waiting;
+    const guint order[] = { 0, 1, 3 };
+
+    fail_unless_equals_int (push_second (h, 0, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (push_second (h, 1, &waiting), GST_FLOW_OK);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+    fail_unless_equals_int (refuse_output (h, alloc, held), 0);
+    fail_unless_equals_int (push_second (h, 2, NULL), GST_FLOW_ERROR);
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 2);
+    recover_output (alloc, held, 0);
+    fail_unless_equals_int (push_second (h, 3, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 1);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 3);
+    gst_buffer_unref (waiting);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_output_pool_refusal_on_first_frame)
+{
+  /* Nothing waits yet: the pool cannot even fill its first buffers. The
+   * refused frame must leave both slots free for the frames after it. */
+  const gboolean fit_modes[] = { TRUE, FALSE };
+
+  for (guint m = 0; m < G_N_ELEMENTS (fit_modes); m++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    GstHarness *h = refusal_harness (&test, alloc, fit_modes[m]);
+    GstBufferPool *pool;
+    GstStructure *config;
+    guint size;
+    const guint order[] = { 1, 2 };
+
+    alloc->refuse_size = 320 * 320 * 3 / 2;
+    fail_unless_equals_int (push_second (h, 0, NULL), GST_FLOW_ERROR);
+    fail_unless_equals_int (fake.job_count, 0);
+    fail_unless_equals_int (fake.fences_handed_out, 0);
+    pool = gst_base_transform_get_buffer_pool (GST_BASE_TRANSFORM (h->element));
+    fail_unless (pool != NULL);
+    fail_if (gst_buffer_pool_is_active (pool));
+    config = gst_buffer_pool_get_config (pool);
+    fail_unless (gst_buffer_pool_config_get_params (config, NULL, &size, NULL,
+            NULL));
+    fail_unless_equals_int (size, alloc->refuse_size);
+    gst_structure_free (config);
+    gst_object_unref (pool);
+    alloc->refuse_size = 0;
+    fail_unless_equals_int (push_second (h, 1, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 0);
+    fail_unless_equals_int (push_second (h, 2, NULL), GST_FLOW_OK);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_output_pool_refusal_during_flush)
+{
+  /* A flush pair runs inside the refused allocation. The flush owns the
+   * waiting frame and releases it; nothing may bring it back. */
+  const gboolean fit_modes[] = { TRUE, FALSE };
+
+  for (guint m = 0; m < G_N_ELEMENTS (fit_modes); m++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    GstHarness *h = refusal_harness (&test, alloc, fit_modes[m]);
+    GstBuffer *held[2] = { NULL, NULL }, *waiting;
+    GstSegment segment;
+    const guint order[] = { 2 };
+    guint n;
+
+    fail_unless_equals_int (push_second (h, 0, &waiting), GST_FLOW_OK);
+    n = refuse_output (h, alloc, held);
+    fail_unless_equals_int (n, 1);
+    alloc->flush_on_alloc = GST_BASE_TRANSFORM (h->element);
+    fail_unless_equals_int (push_second (h, 1, NULL), GST_FLOW_ERROR);
+    fail_unless (alloc->flush_on_alloc == NULL);
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 1);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 0);
+    recover_output (alloc, held, n);
+    gst_segment_init (&segment, GST_FORMAT_TIME);
+    fail_unless (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+    fail_unless_equals_int (push_second (h, 2, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 0);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    gst_buffer_unref (waiting);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_output_pool_refusal_twice)
+{
+  /* The spare buffer is held, so inputs 1 and 2 are both refused while
+   * frame 0 waits. Frame 0 must survive both and lead after recovery. */
+  const gboolean fit_modes[] = { TRUE, FALSE };
+
+  for (guint m = 0; m < G_N_ELEMENTS (fit_modes); m++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    GstHarness *h = refusal_harness (&test, alloc, fit_modes[m]);
+    GstBuffer *held[2] = { NULL, NULL }, *waiting;
+    const guint order[] = { 0, 3 };
+    guint n;
+
+    fail_unless_equals_int (push_second (h, 0, &waiting), GST_FLOW_OK);
+    n = refuse_output (h, alloc, held);
+    fail_unless_equals_int (n, 1);
+    for (guint i = 1; i <= 2; i++) {
+      fail_unless_equals_int (push_second (h, i, NULL), GST_FLOW_ERROR);
+      fail_unless_equals_int (gst_harness_buffers_in_queue (h), 0);
+      fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 2);
+    }
+    fail_unless_equals_int (fake.process_async_calls, 1);
+    recover_output (alloc, held, n);
+    fail_unless_equals_int (push_second (h, 3, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 1);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    gst_buffer_unref (waiting);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_output_pool_refusal_then_eos)
+{
+  /* End of stream follows the refusal while the pool is still refusing.
+   * The waiting frame needs no new buffer and must still come out. */
+  const gboolean fit_modes[] = { TRUE, FALSE };
+
+  for (guint m = 0; m < G_N_ELEMENTS (fit_modes); m++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    GstHarness *h = refusal_harness (&test, alloc, fit_modes[m]);
+    GstBuffer *held[2] = { NULL, NULL }, *waiting;
+    const guint order[] = { 0, 1 };
+
+    fail_unless_equals_int (push_second (h, 0, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (push_second (h, 1, &waiting), GST_FLOW_OK);
+    fail_unless_equals_int (refuse_output (h, alloc, held), 0);
+    fail_unless_equals_int (push_second (h, 2, NULL), GST_FLOW_ERROR);
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 2);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    fail_unless_equals_int (GST_MINI_OBJECT_REFCOUNT_VALUE (waiting), 1);
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    recover_output (alloc, held, 0);
+    gst_buffer_unref (waiting);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
 GST_START_TEST (test_fit_fault_charges_only_submitted_operation)
 {
   const GstMppRgaOperation types[] = {GST_MPP_RGA_OP_BAR,
@@ -4694,6 +4964,11 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_fit_picture_demotion_despite_successful_bars);
   tcase_add_test (test_case, test_fit_fault_charges_only_submitted_operation);
   tcase_add_test (test_case, test_fit_off_preserves_ready_frame_on_async_error);
+  tcase_add_test (test_case, test_fit_output_pool_refusal);
+  tcase_add_test (test_case, test_fit_output_pool_refusal_on_first_frame);
+  tcase_add_test (test_case, test_fit_output_pool_refusal_during_flush);
+  tcase_add_test (test_case, test_fit_output_pool_refusal_twice);
+  tcase_add_test (test_case, test_fit_output_pool_refusal_then_eos);
   tcase_add_test (test_case, test_fit_failure_stops_publication_and_isolates_picture);
   tcase_add_test (test_case, test_fit_bgra_pitch_before_any_bar);
   tcase_add_test (test_case, test_fit_input_stride_and_crop_limits);
