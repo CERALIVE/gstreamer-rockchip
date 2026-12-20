@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <rga/im2d.h>
@@ -213,6 +214,7 @@ typedef struct
   guint fail_job;
   guint flush_job;
   GstBaseTransform *flush_target;
+  gboolean flush_before_async;
   gboolean async_supported;
   gboolean unsignalled;
   gboolean missing_fence;
@@ -264,6 +266,15 @@ fake_blit (rga_info_t * src, rga_info_t * dst, gpointer user_data)
   return 0;
 }
 
+static void
+inject_flush_pair (GstBaseTransform *base)
+{
+  GstBaseTransformClass *klass = GST_BASE_TRANSFORM_GET_CLASS (base);
+
+  klass->sink_event (base, gst_event_new_flush_start ());
+  klass->sink_event (base, gst_event_new_flush_stop (TRUE));
+}
+
 static gint
 fake_process (const GstMppRgaIm2dRequest * request, gpointer user_data)
 {
@@ -275,13 +286,8 @@ fake_process (const GstMppRgaIm2dRequest * request, gpointer user_data)
     fake->jobs[fake->job_count++] = *request;
   if (fake->job_count == fake->fail_job)
     return IM_STATUS_FAILED;
-  if (fake->job_count == fake->flush_job) {
-    GstBaseTransform *base = fake->flush_target;
-    GstBaseTransformClass *klass = GST_BASE_TRANSFORM_GET_CLASS (base);
-
-    klass->sink_event (base, gst_event_new_flush_start ());
-    klass->sink_event (base, gst_event_new_flush_stop (TRUE));
-  }
+  if (fake->job_count == fake->flush_job)
+    inject_flush_pair (fake->flush_target);
   if (fake->submit_im2d) {
     gint status = gst_mpp_rga_real_process (request, NULL);
 
@@ -299,6 +305,10 @@ fake_async_supported (gpointer user_data)
 {
   FakeRga *fake = user_data;
 
+  if (fake->flush_before_async) {
+    fake->flush_before_async = FALSE;
+    inject_flush_pair (fake->flush_target);
+  }
   return fake->async_supported;
 }
 
@@ -323,6 +333,8 @@ fake_process_async (const GstMppRgaIm2dRequest * request,
   fail_unless (*release_fence_fd >= 0);
   fail_unless (fake->fences_handed_out < FAKE_RGA_MAX_FENCES);
   fake->fences[fake->fences_handed_out++] = *release_fence_fd;
+  if (fake->job_count == fake->flush_job)
+    inject_flush_pair (fake->flush_target);
   if (fake->block_submit) {
     g_atomic_int_set (&fake->submit_entered, 1);
     while (!g_atomic_int_get (&fake->submit_release))
@@ -451,6 +463,9 @@ typedef struct {
   GstDmaBufAllocator parent;
   gboolean refuse_tile;
   guint tiles;
+  gint tile_fd;
+  GstBaseTransform *flush_on_alloc;
+  gsize refuse_size;
 } TestDmaAllocator;
 typedef struct { GstDmaBufAllocatorClass parent; } TestDmaAllocatorClass;
 G_DEFINE_TYPE (TestDmaAllocator, test_dma_allocator, GST_TYPE_DMABUF_ALLOCATOR);
@@ -459,16 +474,25 @@ static GstMemory *
 test_dma_alloc (GstAllocator * allocator, gsize size, GstAllocationParams * params)
 {
   TestDmaAllocator *test = (TestDmaAllocator *) allocator;
+  gboolean tile = size == 512 * 512 * 3 / 2 || size == 512 * 512 * 4;
   gchar *name = NULL;
   gint fd;
   (void) params;
-  if (size == 512 * 512 * 3 / 2 || size == 512 * 512 * 4) {
+  if (test->flush_on_alloc) {
+    inject_flush_pair (test->flush_on_alloc);
+    test->flush_on_alloc = NULL;
+  }
+  if (size == test->refuse_size)
+    return NULL;
+  if (tile) {
     if (test->refuse_tile)
       return NULL;
     test->tiles++;
   }
   fd = g_file_open_tmp ("rga-pool-test-XXXXXX", &name, NULL);
   fail_unless (fd >= 0);
+  if (tile)
+    test->tile_fd = fd;
   fail_unless_equals_int (ftruncate (fd, size), 0);
   g_unlink (name);
   g_free (name);
@@ -563,6 +587,41 @@ check_job (const GstMppRgaIm2dRequest * job, gint x, gint y, gint w, gint h)
       job->src_wstride, job->dst_wstride, job->usage);
 }
 
+static void
+check_bar_source (const GstMppRgaIm2dRequest *bar, const TestDmaAllocator *alloc)
+{
+  guint8 pixel[4];
+  const guint8 bgra[] = { 0, 0, 0, 255 };
+
+  fail_unless (alloc->tiles > 0);
+  fail_unless_equals_int (bar->src_fd, alloc->tile_fd);
+  fail_unless (bar->src_fd != bar->dst_fd);
+  fail_unless_equals_int (bar->src_handle, 0);
+  fail_unless_equals_int (bar->src_format, bar->dst_format);
+  fail_unless_equals_int (bar->src_x, 0);
+  fail_unless_equals_int (bar->src_y, 0);
+  fail_unless_equals_int (bar->src_wstride, 512);
+  fail_unless_equals_int (bar->src_hstride, 512);
+  fail_unless_equals_int (bar->usage, 0);
+  fail_unless_equals_int (bar->interp, IM_INTERP_DEFAULT);
+  fail_unless_equals_int (bar->src_color_space_mode, IM_COLOR_SPACE_DEFAULT);
+  fail_unless_equals_int (bar->dst_color_space_mode, IM_COLOR_SPACE_DEFAULT);
+  fail_unless (gst_video_colorimetry_is_equal (&bar->colorspace_in,
+          &bar->colorspace_out));
+  fail_if (bar->csc_fallback);
+  fail_unless_equals_int (pread (bar->src_fd, pixel, sizeof pixel, 0), 4);
+  if (bar->src_format == RK_FORMAT_BGRA_8888) {
+    fail_unless (memcmp (pixel, bgra, sizeof pixel) == 0);
+  } else {
+    fail_unless_equals_int (bar->src_format, RK_FORMAT_YCbCr_420_SP);
+    fail_unless_equals_int (pixel[0],
+        bar->colorspace_out.range == GST_VIDEO_COLOR_RANGE_0_255 ? 0 : 16);
+    fail_unless_equals_int (pread (bar->src_fd, pixel, 2, 512 * 512), 2);
+    fail_unless_equals_int (pixel[0], 128);
+    fail_unless_equals_int (pixel[1], 128);
+  }
+}
+
 GST_START_TEST (test_fit_rectangles_and_pixel_aspect_changes)
 {
   const struct
@@ -601,13 +660,14 @@ GST_START_TEST (test_fit_rectangles_and_pixel_aspect_changes)
   TestDmaAllocator *allocator = fit_allocator (&test);
   FakeRga painting = {.available = TRUE, .submit_im2d = TRUE};
   TestConvert painter = test_convert_new (&painting);
+  TestDmaAllocator *paint_alloc = fit_allocator (&painter);
   guint i, j;
 
   gst_element_set_bus (GST_ELEMENT (base), bus);
   g_object_set (base, "fit", TRUE, NULL);
   allocator->refuse_tile = TRUE;
-  fit_allocator (&painter);
-  g_object_set (painter.convert, "fit", TRUE, NULL);
+  g_object_set (painter.convert, "fit", TRUE, "interpolation", IM_INTERP_LINEAR,
+      NULL);
   for (j = 0; j < G_N_ELEMENTS (formats); j++) {
     for (i = 0; i < G_N_ELEMENTS (cases); i++) {
       const gint cw = cases[i].canvas_w, ch = cases[i].canvas_h;
@@ -669,11 +729,25 @@ GST_START_TEST (test_fit_rectangles_and_pixel_aspect_changes)
       before = painting.process_calls;
       fail_unless_equals_int (klass->transform (GST_BASE_TRANSFORM (
                   painter.convert), input, output), GST_FLOW_OK);
+      /* Check each exposed edge, including both 656-row horizontal bars
+       * for a wide camera on a portrait canvas and single spare pairs. */
+      for (guint edge = 0; edge < (guint) ((x != 0) + (w != cw) +
+              (y != 0) + (h != ch)); edge++) {
+        check_bar_source (&painting.jobs[edge], paint_alloc);
+        fail_unless (painting.jobs[edge].src_fd !=
+            gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (input, 0)));
+      }
       if (w != cw && x < 68) {
         fail_unless_equals_int (painting.process_calls, before + 3);
         check_job (&painting.jobs[0], 0, w, ch, 2);
         check_job (&painting.jobs[1], 0, 0, ch, w);
         check_job (&painting.jobs[2], 0, 0, cw, ch);
+        fail_unless_equals_int (painting.jobs[0].src_rect_height, 2);
+        fail_unless_equals_int (painting.jobs[2].interp, IM_INTERP_DEFAULT);
+        fail_unless_equals_int (painting.jobs[2].dst_color_space_mode,
+            IM_COLOR_SPACE_DEFAULT);
+        fail_unless (gst_video_colorimetry_is_equal (
+                &painting.jobs[2].colorspace_in, &painting.jobs[2].colorspace_out));
       } else {
         guint n = 0;
 
@@ -3104,6 +3178,68 @@ fit_nv12 (TestConvert * test, gint width, gint height, gint w, gint h)
       GST_BASE_TRANSFORM (test->convert), input, output);
 }
 
+GST_START_TEST (test_fit_even_side_bars_at_rga_minimum)
+{
+  /* Odd nominal margins cannot be submitted. Center on the preceding
+   * even column and give the spare pair to the right. A single narrow
+   * side requires painting the entire canvas clockwise. */
+  const struct {
+    gint nominal, left, right;
+    gboolean scratch;
+  } cases[] = {
+    {65, 64, 66, TRUE}, {66, 66, 66, TRUE},
+    {67, 66, 68, TRUE}, {68, 68, 68, FALSE}
+  };
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  GstMppRgaIm2dRequest *jobs = fake.jobs;
+
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  g_object_set (test.convert, "fit", TRUE, NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    gint width = 320 + 2 * cases[i].nominal;
+    gint left = cases[i].left, right = cases[i].right;
+
+    fake.job_count = 0;
+    fail_unless_equals_int (fit_nv12 (&test, 320, 320, width, 320), GST_FLOW_OK);
+    check_bar_source (jobs, allocator);
+    check_bar_source (jobs + 1, allocator);
+    fail_unless_equals_int (jobs[0].src_rect_width, 68);
+    fail_unless_equals_int (jobs[1].src_rect_width, 68);
+    if (cases[i].scratch) {
+      fail_unless_equals_int (fake.job_count, 4);
+      check_job (jobs, 0, 0, 320, left);
+      check_job (jobs + 1, 0, left + 320, 320, right);
+      check_job (jobs + 2, 0, left, 320, 320);
+      check_job (jobs + 3, 0, 0, width, 320);
+      fail_unless_equals_int (jobs[2].usage, IM_HAL_TRANSFORM_ROT_90);
+      fail_unless_equals_int (jobs[3].usage, IM_HAL_TRANSFORM_ROT_270);
+      fail_unless_equals_int (jobs[3].src_rect_width, 320);
+      fail_unless_equals_int (jobs[3].src_rect_height, width);
+    } else {
+      fail_unless_equals_int (fake.job_count, 3);
+      check_job (jobs, 0, 0, left, 320);
+      check_job (jobs + 1, left + 320, 0, right, 320);
+      check_job (jobs + 2, left, 0, 320, 320);
+      fail_unless_equals_int (jobs[2].usage, 0);
+    }
+    g_print ("SIDE %d -> %d/%d jobs=%u\n", cases[i].nominal, left, right,
+        fake.job_count);
+  }
+  /* First even bar wider than the minimum source can cover at 8x. */
+  fake.job_count = 0;
+  fail_unless_equals_int (fit_nv12 (&test, 320, 320, 1412, 320), GST_FLOW_OK);
+  fail_unless_equals_int (fake.job_count, 3);
+  check_job (jobs, 0, 0, 546, 320);
+  check_job (jobs + 1, 866, 0, 546, 320);
+  for (guint i = 0; i < 2; i++) {
+    check_bar_source (jobs + i, allocator);
+    fail_unless_equals_int (jobs[i].src_rect_width, 70);
+  }
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
 GST_START_TEST (test_fit_repaints_black_and_replaces_tile_on_color_change)
 {
   FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
@@ -3146,6 +3282,7 @@ GST_START_TEST (test_fit_repaints_black_and_replaces_tile_on_color_change)
         fail_unless_equals_int (bar[k].dst_fd,
             gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (output, 0)));
       for (k = 0; k < 2; k++) {
+        check_bar_source (bar + k, allocator);
         fail_unless_equals_int (bar[k].src_width, 512);
         fail_unless_equals_int (bar[k].src_height, 512);
         fail_unless_equals_int (bar[k].src_format,
@@ -3246,6 +3383,128 @@ GST_START_TEST (test_fit_reduction_boundary_and_rotated_scale)
 }
 GST_END_TEST;
 
+static void
+check_nv12_scratch (const GstMppRgaIm2dRequest *writer,
+    const GstMppRgaIm2dRequest *reader, gint width, gint height,
+    gint pitch, gint rows, gint uv_offset)
+{
+  struct stat info;
+
+  fail_unless_equals_int (writer->dst_fd, reader->src_fd);
+  fail_unless_equals_int (writer->dst_format, RK_FORMAT_YCbCr_420_SP);
+  fail_unless_equals_int (reader->src_format, RK_FORMAT_YCbCr_420_SP);
+  fail_unless_equals_int (writer->dst_width, width);
+  fail_unless_equals_int (writer->dst_height, height);
+  fail_unless_equals_int (reader->src_width, width);
+  fail_unless_equals_int (reader->src_height, height);
+  fail_unless_equals_int (reader->src_x, 0);
+  fail_unless_equals_int (reader->src_y, 0);
+  fail_unless_equals_int (reader->src_rect_width, width);
+  fail_unless_equals_int (reader->src_rect_height, height);
+  fail_unless_equals_int (writer->dst_wstride, pitch);
+  fail_unless_equals_int (reader->src_wstride, pitch);
+  fail_unless_equals_int (writer->dst_hstride, rows);
+  fail_unless_equals_int (reader->src_hstride, rows);
+  fail_unless_equals_int (writer->dst_wstride * writer->dst_hstride, uv_offset);
+  fail_unless_equals_int (reader->src_wstride * reader->src_hstride, uv_offset);
+  fail_unless_equals_int (fstat (reader->src_fd, &info), 0);
+  fail_unless_equals_uint64 (info.st_size, uv_offset + uv_offset / 2);
+  g_print ("NV12 scratch %dx%d pitch=%d rows=%d UV=%d\n", width, height,
+      pitch, rows, uv_offset);
+}
+
+GST_START_TEST (test_fit_anamorphic_mixed_scale)
+{
+  /* PAR maps either extreme raster to the canvas. One axis needs a
+   * reduction pass; the other must not be enlarged by that pass. */
+  const struct {
+    gint sw, sh, w, h;
+  } cases[] = {
+    {68, 2562, 320, 320}, {2562, 68, 320, 320},
+    {68, 2562, 640, 320}, {2562, 68, 320, 640}
+  };
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+
+  fit_allocator (&test);
+  g_object_set (base, "fit", TRUE, NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    gint sw = cases[i].sw, sh = cases[i].sh, w = cases[i].w, h = cases[i].h;
+    g_autofree gchar *src = g_strdup_printf ("video/x-raw,format=NV12,"
+        "width=%d,height=%d,pixel-aspect-ratio=%d/%d", sw, sh, w * sh, h * sw);
+    g_autofree gchar *dst = g_strdup_printf ("video/x-raw,format=NV12,"
+        "width=%d,height=%d", w, h);
+    g_autoptr (GstBuffer) in = new_nv12_buffer (TRUE, sw, sh,
+        GST_ROUND_UP_16 (sw), sh);
+    g_autoptr (GstBuffer) out = new_nv12_buffer (TRUE, w, h, w, h);
+    GstFlowReturn flow;
+
+    set_convert_caps (test.convert, src, dst);
+    fake.job_count = 0;
+    flow = GST_BASE_TRANSFORM_GET_CLASS (base)->transform (base, in, out);
+    if (w == 640 || h == 640) {
+      fail_unless_equals_int (flow, GST_FLOW_NOT_NEGOTIATED);
+      fail_unless_equals_int (fake.job_count, 0);
+    } else {
+      fail_unless_equals_int (flow, GST_FLOW_OK);
+      fail_unless_equals_int (fake.job_count, 2);
+      check_job (fake.jobs, 0, 0, sw == 68 ? 68 : 322, sh == 68 ? 68 : 322);
+      check_job (fake.jobs + 1, 0, 0, 320, 320);
+    }
+  }
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_reduction_crops_once_and_converts_on_the_rgb_leg)
+{
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  GstMppRgaIm2dRequest *reduce = fake.jobs + 2, *picture = fake.jobs + 3;
+  gsize offsets[GST_VIDEO_MAX_PLANES] = { 0 };
+  gint input_stride[GST_VIDEO_MAX_PLANES] = { 2160 * 4 };
+  gint output_stride[GST_VIDEO_MAX_PLANES] = { 640 * 4 };
+
+  g_object_set (test.convert, "fit", TRUE, "crop-y", 8u, NULL);
+  for (guint rgb_in = 0; rgb_in <= 1; rgb_in++) {
+    g_autoptr (GstBuffer) in = rgb_in ?
+        new_video_buffer (TRUE, GST_VIDEO_FORMAT_BGRA, 2160, 3848, 1,
+            offsets, input_stride, 2160 * 3848 * 4) :
+        new_nv12_buffer (TRUE, 2160, 3848, 2160, 3848);
+    g_autoptr (GstBuffer) out = rgb_in ?
+        new_nv12_buffer (TRUE, 640, 360, 640, 368) :
+        new_video_buffer (TRUE, GST_VIDEO_FORMAT_BGRA, 640, 360, 1,
+            offsets, output_stride, 640 * 360 * 4);
+
+    set_convert_caps (test.convert, rgb_in ?
+        "video/x-raw,format=BGRA,width=2160,height=3848,colorimetry=sRGB" :
+        "video/x-raw,format=NV12,width=2160,height=3848,colorimetry=bt709",
+        rgb_in ? "video/x-raw,format=NV12,width=640,height=360,colorimetry=bt709" :
+        "video/x-raw,format=BGRA,width=640,height=360,colorimetry=sRGB");
+    fake.job_count = 0;
+    cache_transform (&test, in, out);
+    fail_unless_equals_int (fake.job_count, 4);
+    check_bar_source (fake.jobs, allocator);
+    check_bar_source (fake.jobs + 1, allocator);
+    check_job (reduce, 0, 0, 270, 480);
+    check_job (picture, 218, 0, 202, 360);
+    fail_unless_equals_int (reduce->src_y, 8);
+    fail_unless_equals_int (reduce->src_rect_height, 3840);
+    fail_unless_equals_int (picture->src_y, 0);
+    fail_unless_equals_int (reduce->dst_color_space_mode,
+        rgb_in ? IM_RGB_TO_YUV_BT709_LIMIT : IM_COLOR_SPACE_DEFAULT);
+    fail_unless_equals_int (picture->dst_color_space_mode,
+        rgb_in ? IM_COLOR_SPACE_DEFAULT : IM_YUV_TO_RGB_BT709_LIMIT);
+    fail_unless_equals_int (reduce->colorspace_out.matrix, GST_VIDEO_COLOR_MATRIX_BT709);
+    fail_unless (gst_video_colorimetry_is_equal (&reduce->colorspace_out,
+            &picture->colorspace_in));
+  }
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
 GST_START_TEST (test_fit_thin_sides_and_intermediate_survive_quarantine)
 {
   FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
@@ -3258,12 +3517,14 @@ GST_START_TEST (test_fit_thin_sides_and_intermediate_survive_quarantine)
   guint64 signal = 1;
   gint canvas, intermediate;
 
-  fit_allocator (&test);
+  TestDmaAllocator *allocator = fit_allocator (&test);
   g_object_set (base, "fit", TRUE, "async-depth", 1, "rotation", 270,
       "hflip", TRUE, "crop-x", 16u, NULL);
   fail_unless_equals_int (fit_nv12 (&test, 2896, 2880, 386, 320), GST_FLOW_OK);
   fail_unless_equals_int (fake.process_calls, 4);
   fail_unless_equals_int (fake.process_async_calls, 1);
+  check_bar_source (jobs, allocator);
+  check_bar_source (jobs + 1, allocator);
   check_job (jobs, 0, 0, 320, 32);
   check_job (jobs + 1, 0, 352, 320, 34);
   check_job (jobs + 2, 0, 0, 360, 360);
@@ -3280,6 +3541,12 @@ GST_START_TEST (test_fit_thin_sides_and_intermediate_survive_quarantine)
   fail_unless_equals_int (jobs[1].dst_fd, canvas);
   fail_unless_equals_int (jobs[3].dst_fd, canvas);
   fail_unless (canvas != jobs[4].dst_fd && canvas != intermediate);
+  /* The UV plane follows padded Y rows, not the visible 360 or 386.
+   * All three writers must address the same canvas as the final reader. */
+  check_nv12_scratch (jobs + 2, jobs + 3, 360, 360, 368, 368, 135424);
+  check_nv12_scratch (jobs, jobs + 4, 320, 386, 320, 400, 128000);
+  check_nv12_scratch (jobs + 1, jobs + 4, 320, 386, 320, 400, 128000);
+  check_nv12_scratch (jobs + 3, jobs + 4, 320, 386, 320, 400, 128000);
   klass->sink_event (base, gst_event_new_flush_start ());
   klass->sink_event (base, gst_event_new_flush_stop (TRUE));
   fail_unless (fcntl (canvas, F_GETFD) >= 0 && fcntl (intermediate, F_GETFD) >= 0);
@@ -3290,6 +3557,87 @@ GST_START_TEST (test_fit_thin_sides_and_intermediate_survive_quarantine)
   fail_unless (fcntl (intermediate, F_GETFD) == -1 && errno == EBADF);
   fail_unless_fences_closed (&fake);
   test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_flush_while_planning_or_before_async)
+{
+  FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+    .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+  TestConvert test = test_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+
+  g_object_set (base, "fit", TRUE, "async-depth", 1, NULL);
+  fake.flush_target = base;
+  allocator->flush_on_alloc = base;
+  fail_unless_equals_int (fit_nv12 (&test, 320, 320, 640, 320),
+      GST_FLOW_FLUSHING);
+  fail_unless_equals_int (fake.job_count, 0);
+  fake.flush_before_async = TRUE;
+  fail_unless_equals_int (fit_nv12 (&test, 320, 320, 640, 320),
+      GST_FLOW_FLUSHING);
+  fail_unless_equals_int (fake.job_count, 2);
+  fail_unless_equals_int (fake.process_async_calls, 0);
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_flush_at_last_bar_and_picture)
+{
+  for (guint depth = 0; depth <= 1; depth++) {
+    /* Flush on return from the first bar (before the second), inside the
+     * second, then inside the picture itself. A full pair leaves flushing
+     * false, so only the generation can prevent stale publication. */
+    for (guint job = 1; job <= 3; job++) {
+      FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+        .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+      TestConvert test = test_convert_new (&fake);
+      TestDmaAllocator *allocator = fit_allocator (&test);
+      GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+      GstBaseTransformClass *klass = GST_BASE_TRANSFORM_GET_CLASS (base);
+      g_autoptr (GstBus) bus = gst_bus_new ();
+      GstBuffer *in = new_nv12_buffer (TRUE, 1920, 1080, 1920, 1088);
+      GstBuffer *out = new_nv12_buffer (TRUE, 1080, 1920, 1088, 1920);
+      gint destroyed = 0;
+      guint async_jobs = depth && job == 3;
+
+      gst_mini_object_weak_ref (GST_MINI_OBJECT (in),
+          escaped_buffer_destroyed, &destroyed);
+      gst_mini_object_weak_ref (GST_MINI_OBJECT (out),
+          escaped_buffer_destroyed, &destroyed);
+      fake.flush_target = base;
+      fake.flush_job = job;
+      gst_element_set_bus (GST_ELEMENT (base), bus);
+      g_object_set (base, "fit", TRUE, "async-depth", depth, NULL);
+      set_convert_caps (test.convert,
+          "video/x-raw,format=NV12,width=1920,height=1080",
+          "video/x-raw,format=NV12,width=1080,height=1920");
+      fail_unless_equals_int (klass->transform (base, in, out), GST_FLOW_FLUSHING);
+      fail_unless_equals_int (fake.job_count, job);
+      fail_unless_equals_int (fake.process_calls, job - async_jobs);
+      fail_unless_equals_int (fake.process_async_calls, async_jobs);
+      check_bar_source (fake.jobs, allocator);
+      check_job (fake.jobs, 0, 0, 1080, 656);
+      if (job >= 2) {
+        check_bar_source (fake.jobs + 1, allocator);
+        check_job (fake.jobs + 1, 0, 1264, 1080, 656);
+      }
+      if (job == 3)
+        check_job (fake.jobs + 2, 0, 656, 1080, 608);
+      gst_buffer_unref (in);
+      gst_buffer_unref (out);
+      fail_unless (klass->stop (base));
+      fail_unless_equals_int (g_atomic_int_get (&destroyed), 2);
+      fail_unless_fences_closed (&fake);
+      fail_unless (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR) == NULL);
+      gst_element_set_bus (GST_ELEMENT (base), NULL);
+      fail_unless (fcntl (allocator->tile_fd, F_GETFD) == -1 && errno == EBADF);
+      g_print ("FLUSH depth=%u jobs=%u async=%u released=%d\n",
+          depth, job, async_jobs, destroyed);
+      test_convert_clear (&test);
+    }
+  }
 }
 GST_END_TEST;
 
@@ -3385,6 +3733,257 @@ GST_START_TEST (test_fit_failure_stops_publication_and_isolates_picture)
   fail_unless_equals_int (fake.process_async_calls, 2);
   fail_unless_fences_closed (&fake);
   gst_harness_teardown (h);
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_bgra_pitch_before_any_bar)
+{
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+  g_autoptr (GstBuffer) in = new_nv12_buffer (TRUE, 320, 320, 320, 320);
+  const gint pitches[] = { 606, 608, 612 };
+
+  g_object_set (base, "fit", TRUE, NULL);
+  set_convert_caps (test.convert,
+      "video/x-raw,format=NV12,width=320,height=320,colorimetry=bt709",
+      "video/x-raw,format=BGRA,width=606,height=320,colorimetry=sRGB");
+  for (guint i = 0; i < G_N_ELEMENTS (pitches); i++) {
+    gsize offsets[GST_VIDEO_MAX_PLANES] = { 0 };
+    gint strides[GST_VIDEO_MAX_PLANES] = { 4 * pitches[i] };
+    g_autoptr (GstBuffer) out = new_video_buffer (TRUE, GST_VIDEO_FORMAT_BGRA,
+        606, 320, 1, offsets, strides, strides[0] * 320);
+    GstFlowReturn flow;
+
+    fake.job_count = 0;
+    flow = GST_BASE_TRANSFORM_GET_CLASS (base)->transform (base, in, out);
+    if (pitches[i] == 606) {
+      fail_unless_equals_int (flow, GST_FLOW_NOT_NEGOTIATED);
+      fail_unless_equals_int (fake.process_calls, 0);
+      fail_unless_equals_int (fake.process_async_calls, 0);
+    } else {
+      fail_unless_equals_int (flow, GST_FLOW_OK);
+      fail_unless_equals_int (fake.job_count, 3);
+      check_bar_source (fake.jobs, allocator);
+      check_bar_source (fake.jobs + 1, allocator);
+      check_job (fake.jobs, 0, 0, 142, 320);
+      check_job (fake.jobs + 1, 462, 0, 144, 320);
+      check_job (fake.jobs + 2, 142, 0, 320, 320);
+      for (guint j = 0; j < 3; j++)
+        fail_unless_equals_int (fake.jobs[j].dst_wstride, pitches[i]);
+    }
+    g_print ("BGRA width=606 pitch=%d flow=%d jobs=%u\n",
+        pitches[i], flow, fake.job_count);
+  }
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_reuses_only_matching_imports_and_counts_csc_once)
+{
+  FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+    .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+  TestConvert test = cache_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  g_autoptr (GstBuffer) in = new_nv12_buffer (TRUE, 320, 320, 320, 320);
+  g_autoptr (GstBuffer) out = new_nv12_buffer (TRUE, 640, 320, 640, 320);
+  g_autoptr (GstBuffer) thin = new_nv12_buffer (TRUE, 386, 320, 400, 320);
+  guint src_handle = 0, dst_handle = 0;
+  guint64 count;
+
+  g_object_set (test.convert, "fit", TRUE, NULL);
+  set_convert_caps (test.convert,
+      "video/x-raw,format=NV12,width=320,height=320,colorimetry=bt709",
+      "video/x-raw,format=NV12,width=640,height=320,colorimetry=bt601");
+  for (guint i = 0; i < 3; i++) {
+    fake.job_count = 0;
+    g_object_set (test.convert, "async-depth", i == 1, NULL);
+    cache_transform (&test, in, out);
+    fail_unless_equals_int (fake.job_count, 3);
+    check_bar_source (fake.jobs, allocator);
+    check_bar_source (fake.jobs + 1, allocator);
+    if (!i) {
+      src_handle = fake.last_request.src_handle;
+      dst_handle = fake.last_request.dst_handle;
+      fail_unless (src_handle && dst_handle);
+    }
+    fail_unless_equals_int (fake.last_request.src_handle, src_handle);
+    fail_unless_equals_int (fake.last_request.dst_handle, dst_handle);
+    if (i == 1)
+      inject_flush_pair (GST_BASE_TRANSFORM (test.convert));
+    g_object_get (test.convert, "csc-fallback-frames", &count, NULL);
+    fail_unless_equals_uint64 (count, i + 1);
+  }
+  fail_unless_fences_closed (&fake);
+  /* Here the picture is synchronous and the last job is a same-format
+   * rotation. It must read the scratch FD, not a cached camera handle. */
+  set_convert_caps (test.convert,
+      "video/x-raw,format=NV12,width=320,height=320,colorimetry=bt709",
+      "video/x-raw,format=NV12,width=386,height=320,colorimetry=bt601");
+  fake.job_count = 0;
+  cache_transform (&test, in, thin);
+  fail_unless_equals_int (fake.job_count, 4);
+  fail_unless (fake.jobs[2].csc_fallback);
+  fail_if (fake.jobs[3].csc_fallback);
+  fail_unless_equals_int (fake.jobs[3].src_handle, 0);
+  fail_unless_equals_int (fake.jobs[3].dst_handle, 0);
+  fail_unless_equals_int (fake.jobs[3].src_fd, fake.jobs[2].dst_fd);
+  g_object_get (test.convert, "csc-fallback-frames", &count, NULL);
+  fail_unless_equals_uint64 (count, 4);
+  test_convert_clear (&test);
+  fail_unless_equals_int (outstanding_imports, 0);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_picture_demotion_despite_successful_bars)
+{
+  FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+    .fail_job = 3};
+  TestConvert test = test_convert_new (&fake);
+  g_autoptr (GstBus) bus = gst_bus_new ();
+  g_autoptr (GError) rejected = NULL;
+
+  fit_allocator (&test);
+  gst_element_set_bus (GST_ELEMENT (test.convert), bus);
+  g_object_set (test.convert, "fit", TRUE, NULL);
+  for (guint i = 0; i <= GST_MPP_RGA_DEMOTION_THRESHOLD; i++) {
+    gboolean demoted = i == GST_MPP_RGA_DEMOTION_THRESHOLD;
+    g_autoptr (GstMessage) message = NULL;
+    g_autoptr (GError) error = NULL;
+
+    fake.job_count = 0;
+    fail_unless_equals_int (fit_nv12 (&test, 320, 320, 640, 320),
+        demoted ? GST_FLOW_NOT_NEGOTIATED : GST_FLOW_ERROR);
+    fail_unless_equals_int (fake.job_count, demoted ? 2 : 3);
+    message = pop_error (bus);
+    gst_message_parse_error (message, &error, NULL);
+    fail_unless (g_error_matches (error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION));
+    if (!i)
+      rejected = g_error_copy (error);
+    /* A request refused before submission must be distinguishable from
+     * one rejected by the device, without freezing the diagnostic text. */
+    fail_unless_equals_int (g_strcmp0 (rejected->message, error->message) != 0,
+        demoted);
+    /* Both use CORE/NEGOTIATION. The demoted status must describe only
+     * the frame for which the backend skipped the picture submission. */
+    fail_unless_equals_int (strstr (error->message, "demoted") != NULL,
+        fake.job_count == 2);
+    if (!i || demoted)
+      g_print ("PICTURE jobs=%u: %s\n", fake.job_count, error->message);
+  }
+  gst_element_set_bus (GST_ELEMENT (test.convert), NULL);
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_unavailable_scratch_and_debug_staging)
+{
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+  g_autoptr (GstBuffer) in = new_nv12_buffer (TRUE, 320, 320, 320, 320);
+  g_autoptr (GstBuffer) out = new_nv12_buffer (FALSE, 320, 320, 320, 320);
+  guint64 rejected, dropped;
+
+  g_object_set (base, "fit", TRUE, NULL);
+  allocator->refuse_size = 320 * 400 * 3 / 2;
+  fail_unless_equals_int (fit_nv12 (&test, 2880, 2880, 386, 320),
+      GST_FLOW_NOT_NEGOTIATED);
+  allocator->refuse_size = 368 * 368 * 3 / 2;
+  fail_unless_equals_int (fit_nv12 (&test, 2880, 2880, 386, 320),
+      GST_FLOW_NOT_NEGOTIATED);
+  g_object_get (base, "layout-rejections", &rejected,
+      "conversion-dropped-frames", &dropped, NULL);
+  fail_unless_equals_uint64 (rejected, 2);
+  fail_unless_equals_uint64 (dropped, 2);
+  g_setenv ("GST_MPP_ALLOW_CPU_COPY", "1", TRUE);
+  set_convert_caps (test.convert, "video/x-raw,format=NV12,width=320,height=320",
+      "video/x-raw,format=NV12,width=320,height=320");
+  fail_unless_equals_int (GST_BASE_TRANSFORM_GET_CLASS (base)->transform (
+          base, in, out), GST_FLOW_NOT_NEGOTIATED);
+  g_unsetenv ("GST_MPP_ALLOW_CPU_COPY");
+  fail_unless_equals_int (fake.process_calls, 0);
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_input_stride_and_crop_limits)
+{
+  const struct {
+    GstVideoFormat format;
+    gint pitch, rows, x, y, w, h;
+    GstFlowReturn expected;
+  } cases[] = {
+    {GST_VIDEO_FORMAT_YUY2, 328, 320, 0, 0, 320, 320, GST_FLOW_OK},
+    {GST_VIDEO_FORMAT_YUY2, 324, 320, 0, 0, 320, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_NV16, 328, 320, 0, 0, 320, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_NV16, 320, 321, 0, 0, 320, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_NV16, 65536, 320, 0, 0, 320, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_NV16, 320, 65536, 0, 0, 320, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_BGRA, 320, 320, 1, 0, 318, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_BGRA, 320, 320, 0, 0, 319, 320, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_BGRA, 320, 320, 0, 0, 320, 319, GST_FLOW_NOT_NEGOTIATED},
+    {GST_VIDEO_FORMAT_BGRA, 320, 320, 0, 0, 66, 320, GST_FLOW_NOT_NEGOTIATED}
+  };
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+  g_autoptr (GstBuffer) out = new_nv12_buffer (TRUE, 320, 320, 320, 320);
+
+  fit_allocator (&test);
+  g_object_set (base, "fit", TRUE, NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    GstVideoFormat format = cases[i].format;
+    g_autofree gchar *src = g_strdup_printf ("video/x-raw,format=%s,"
+        "width=320,height=320", gst_video_format_to_string (format));
+    gsize offsets[GST_VIDEO_MAX_PLANES] = { 0 };
+    gint stride[GST_VIDEO_MAX_PLANES] = {
+      cases[i].pitch * (format == GST_VIDEO_FORMAT_BGRA ? 4 : 2)
+    };
+    g_autoptr (GstBuffer) in = format == GST_VIDEO_FORMAT_NV16 ?
+        new_nv16_buffer (TRUE, 320, 320, cases[i].pitch, cases[i].rows) :
+        new_video_buffer (TRUE, format, 320, 320, 1, offsets, stride,
+            stride[0] * 320);
+
+    set_convert_caps (test.convert, src, "video/x-raw,format=NV12,width=320,height=320");
+    g_object_set (base, "crop-x", cases[i].x, "crop-y", cases[i].y,
+        "crop-w", cases[i].w, "crop-h", cases[i].h, NULL);
+    fake.job_count = 0;
+    fail_unless_equals_int (GST_BASE_TRANSFORM_GET_CLASS (base)->transform (
+            base, in, out), cases[i].expected);
+    fail_unless_equals_int (fake.job_count, cases[i].expected == GST_FLOW_OK);
+  }
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_visible_size_endpoints)
+{
+  FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  TestDmaAllocator *allocator = fit_allocator (&test);
+
+  g_object_set (test.convert, "fit", TRUE, NULL);
+  fail_unless_equals_int (fit_nv12 (&test, 320, 2, 320, 320), GST_FLOW_OK);
+  fail_unless_equals_int (fake.job_count, 3);
+  check_bar_source (fake.jobs, allocator);
+  check_bar_source (fake.jobs + 1, allocator);
+  check_job (fake.jobs, 0, 0, 320, 158);
+  check_job (fake.jobs + 1, 0, 160, 320, 160);
+  check_job (fake.jobs + 2, 0, 158, 320, 2);
+  fake.job_count = 0;
+  fail_unless_equals_int (fit_nv12 (&test, 8176, 544, 1022, 68), GST_FLOW_OK);
+  fail_unless_equals_int (fit_nv12 (&test, 544, 8176, 68, 1022), GST_FLOW_OK);
+  fail_unless_equals_int (fake.job_count, 2);
+  check_job (fake.jobs, 0, 0, 1022, 68);
+  check_job (fake.jobs + 1, 0, 0, 68, 1022);
+  g_object_set (test.convert, "rotation", 270, NULL);
+  fail_unless_equals_int (fit_nv12 (&test, 2160, 3840, 640, 360), GST_FLOW_OK);
+  fail_unless_equals_int (fake.job_count, 3);
+  check_job (fake.jobs + 2, 0, 0, 640, 360);
   test_convert_clear (&test);
 }
 GST_END_TEST;
@@ -3489,11 +4088,22 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_fit_caps_both_directions);
   tcase_add_test (test_case, test_fit_colorimetry_identity);
   tcase_add_test (test_case, test_fit_refuses_invalid_geometry);
+  tcase_add_test (test_case, test_fit_even_side_bars_at_rga_minimum);
   tcase_add_test (test_case, test_fit_repaints_black_and_replaces_tile_on_color_change);
   tcase_add_test (test_case, test_fit_reduction_boundary_and_rotated_scale);
+  tcase_add_test (test_case, test_fit_anamorphic_mixed_scale);
+  tcase_add_test (test_case, test_fit_reduction_crops_once_and_converts_on_the_rgb_leg);
   tcase_add_test (test_case, test_fit_thin_sides_and_intermediate_survive_quarantine);
   tcase_add_test (test_case, test_fit_flush_between_jobs);
+  tcase_add_test (test_case, test_fit_flush_at_last_bar_and_picture);
+  tcase_add_test (test_case, test_fit_flush_while_planning_or_before_async);
+  tcase_add_test (test_case, test_fit_unavailable_scratch_and_debug_staging);
+  tcase_add_test (test_case, test_fit_reuses_only_matching_imports_and_counts_csc_once);
+  tcase_add_test (test_case, test_fit_picture_demotion_despite_successful_bars);
   tcase_add_test (test_case, test_fit_failure_stops_publication_and_isolates_picture);
+  tcase_add_test (test_case, test_fit_bgra_pitch_before_any_bar);
+  tcase_add_test (test_case, test_fit_input_stride_and_crop_limits);
+  tcase_add_test (test_case, test_fit_visible_size_endpoints);
   tcase_add_test (test_case, test_fit_checks_scale_minimum_alignment_and_enlargement);
   tcase_add_test (test_case,
       test_rotation_and_crop_fixate_natural_output_dimensions);
