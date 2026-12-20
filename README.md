@@ -244,11 +244,15 @@ continues to force conversion refusal. Without an available 2D path, conversion
 fails with `GST_FLOW_NOT_NEGOTIATED` rather than silently copying on the CPU.
 
 The separate `rockchiprga` plugin registers `rgaconvert` and `rgacompositor` at
-rank `NONE` for explicit engine selection. `rgaconvert` performs scale, crop,
+rank `NONE` for explicit engine selection. By default `rgaconvert` performs scale, crop,
 color conversion, rotation, and flip as one librga `improcess` operation over
 DMA-BUF input and output. Negotiated src caps select output geometry, including
 the natural width/height swap for 90° and 270° rotation. System-memory staging
 remains debug-only behind the same `GST_MPP_ALLOW_CPU_COPY=1` switch.
+Set [`fit=true`](docs/RGA-MPP-INTERACTION.md#fitting-a-picture) before PAUSED
+to keep the cropped picture's display aspect ratio and paint black bars
+inside a square-pixel NV12 or BGRA canvas. Fit requires DMA-BUF on both sides.
+Its host checks cover requests and ownership, not RK3588 pixel quality.
 
 Color conversion uses the negotiated YUV matrix and range, including GStreamer's
 resolution-based defaults when caps omit colorimetry. BT.601 and BT.709 are

@@ -953,6 +953,12 @@ gst_mpp_rga_operation_name (GstMppRgaOperation operation)
       return "rgacompositor-copy";
     case GST_MPP_RGA_OP_COMPOSITE:
       return "rgacompositor";
+    case GST_MPP_RGA_OP_BAR:
+      return "rgaconvert-bar";
+    case GST_MPP_RGA_OP_REDUCE:
+      return "rgaconvert-reduce";
+    case GST_MPP_RGA_OP_ROTATE_CANVAS:
+      return "rgaconvert-rotate-canvas";
     default:
       return "unknown";
   }

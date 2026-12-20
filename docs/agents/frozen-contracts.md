@@ -132,7 +132,7 @@ The following are compatibility contracts, not cleanup opportunities:
   baseline in the same kernel boot; they are separate from U3 chroma limits.
   The owner authorizes `.3` with these documented limitations. See the
   2026-09-08 evidence and release disposition in `tests/board/DRILL-RESULTS.md`.
-- **`rgaconvert` properties used by the engine:** the six transform properties
+- **`rgaconvert` properties used by the engine:** the transform properties
   keep their names, types, defaults, ranges, and enum/flag nicks. A consumer
   graph names them literally, so a rename is a cross-repository migration.
 
@@ -147,6 +147,13 @@ The following are compatibility contracts, not cleanup opportunities:
   | `crop-x` / `crop-y` | uint | `0` | `0`–`G_MAXUINT`, input crop origin |
   | `crop-w` / `crop-h` | uint | `0` | `0`–`G_MAXUINT`; **zero means "the remaining extent"**, not "an empty crop" |
   | `async-depth` | uint | `0` | `0`–`1`; `0` submits synchronously (the shipped behaviour), `1` enables depth-1 `IM_ASYNC` pipelining and adds one frame of latency |
+  | `fit` | boolean | `FALSE` | Set through READY to preserve display aspect inside square-pixel NV12 or BGRA output |
+
+  **Fit [EXISTS, host only].** With `fit=true`, use linear DMA-BUF on both
+  sides. The canvas has even dimensions from 68 to 4096. Bars, optional
+  reduction, picture and optional canvas rotation use separate health keys.
+  Only the last job may run asynchronously. Its fence owns both scratch
+  surfaces through quarantine. See [limits and checks](../RGA-MPP-INTERACTION.md#fitting-a-picture).
 
   `crop-{x,y,w,h}` are four separate properties by design — an operator sets
   only the edges it wants and leaves the rest at the default. Zero width or
