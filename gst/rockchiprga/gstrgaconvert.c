@@ -773,6 +773,18 @@ gst_rga_convert_valid_par (const GstStructure * structure)
       p > 0 && q > 0);
 }
 
+static GstRgaMemoryKind
+gst_rga_convert_negotiation_kind (const GstCaps * caps, guint index,
+    gboolean fit)
+{
+  /* Unlike fixed caps, a DMA_DRM template still has a list of fourccs.
+   * Match its format tag so it participates in the identity pass. */
+  if (fit && g_strcmp0 (gst_structure_get_string (
+              gst_caps_get_structure (caps, index), "format"), "DMA_DRM") == 0)
+    return GST_RGA_MEMORY_DMA_DRM;
+  return gst_rga_convert_memory_kind (caps, index);
+}
+
 static GstCaps *
 gst_rga_convert_transform_caps (GstBaseTransform * transform,
     GstPadDirection direction, GstCaps * caps, GstCaps * filter)
@@ -795,8 +807,8 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
     for (input_index = 0; input_index < gst_caps_get_size (caps);
         input_index++) {
       const GstStructure *input = gst_caps_get_structure (caps, input_index);
-      GstRgaMemoryKind input_kind = gst_rga_convert_memory_kind (caps,
-          input_index);
+      GstRgaMemoryKind input_kind = gst_rga_convert_negotiation_kind (caps,
+          input_index, fit);
       guint template_index;
 
       if (fit && direction == GST_PAD_SINK &&
@@ -805,8 +817,8 @@ gst_rga_convert_transform_caps (GstBaseTransform * transform,
         continue;
       for (template_index = 0;
           template_index < gst_caps_get_size (templates); template_index++) {
-        GstRgaMemoryKind template_kind = gst_rga_convert_memory_kind (templates,
-            template_index);
+        GstRgaMemoryKind template_kind = gst_rga_convert_negotiation_kind (
+            templates, template_index, fit);
         GstStructure *output;
         GstCapsFeatures *features;
 
@@ -874,8 +886,9 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
   guint crop_h;
   guint width;
   guint height;
+  gboolean fit = gst_rga_convert_fit_enabled (transform);
 
-  if (direction == GST_PAD_SINK && gst_rga_convert_fit_enabled (transform)) {
+  if (direction == GST_PAD_SINK && fit) {
     GstCaps *restricted = gst_rga_convert_fit_caps (othercaps);
     gst_caps_unref (othercaps);
     if (gst_caps_is_empty (restricted))
@@ -891,7 +904,7 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
         (GST_VIDEO_INFO_FORMAT (&info));
 
 #if GST_CHECK_VERSION(1, 24, 0)
-    if (gst_rga_convert_memory_kind (othercaps, 0) ==
+    if (gst_rga_convert_negotiation_kind (othercaps, 0, fit) ==
         GST_RGA_MEMORY_DMA_DRM) {
       guint32 fourcc = gst_video_dma_drm_fourcc_from_format
           (GST_VIDEO_INFO_FORMAT (&info));
@@ -939,6 +952,19 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
           gst_video_format_get_info (gst_video_format_from_string (out_format)) :
           NULL;
 
+#if GST_CHECK_VERSION(1, 24, 0)
+      if (fit && g_strcmp0 (out_format, "DMA_DRM") == 0) {
+        const gchar *drm = gst_structure_get_string (output, "drm-format");
+        guint64 modifier;
+
+        if (drm) {
+          guint32 fourcc = gst_video_dma_drm_fourcc_from_string (drm, &modifier);
+
+          out_info = gst_video_format_get_info (
+              gst_video_dma_drm_fourcc_to_format (fourcc));
+        }
+      }
+#endif
       /* Geometry and YUV subsampling do not change the matrix/range. Do not
        * copy a YUV matrix into RGB or overwrite an explicit CSC request. */
       if (out_info &&

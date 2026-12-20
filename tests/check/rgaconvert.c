@@ -496,6 +496,16 @@ GST_START_TEST (test_fit_rectangles_and_pixel_aspect_changes)
     {1080, 1920, 1, 1, 0, 0, 0, 1920, 1080, 656, 0, 608, 1080},
     {1920, 1200, 1, 1, 0, 0, 0, 1920, 1080, 96, 0, 1728, 1080},
     {1920, 1080, 1, 1, 0, 0, 0, 852, 480, 0, 0, 852, 480},
+    /* At full height 850 * 1701/1700 = 850.5. The 1.5 pixel gap fills
+     * even though nearest-even alone would round down to 850. */
+    {850, 480, 1701, 1700, 0, 0, 0, 852, 480, 0, 0, 852, 480},
+    {850, 480, 851, 850, 0, 0, 0, 852, 480, 0, 0, 852, 480},
+    /* Square pixels leave exactly 852 - 850 = 2, outside the strict rule.
+     * x = 2 * floor(2/4) = 0, so both spare pixels go on the right. */
+    {850, 480, 1, 1, 0, 0, 0, 852, 480, 0, 0, 850, 480},
+    /* Full width keeps h = 1078. The gap is 1080 - 1078 = 2, so
+     * y = 2 * floor(2/4) = 0, not 1. Both spare rows go below. */
+    {1920, 1078, 1, 1, 0, 0, 0, 1920, 1080, 0, 0, 1920, 1078},
     {1920, 1080, 1, 1, 240, 1440, 0, 1920, 1080, 240, 0, 1440, 1080},
     {1920, 1080, 1, 1, 0, 0, 90, 1920, 1080, 656, 0, 608, 1080},
     {1440, 1080, 4, 3, 0, 0, 270, 1920, 1080, 656, 0, 608, 1080},
@@ -615,6 +625,71 @@ GST_START_TEST (test_fit_full_frame_matches_default_request)
   gst_element_set_state (GST_ELEMENT (base), GST_STATE_NULL);
   gst_buffer_unref (input);
   gst_buffer_unref (output);
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_colorimetry_identity)
+{
+  const struct { const gchar *format, *color; } cases[] = {
+#if GST_CHECK_VERSION(1, 24, 0)
+    {"DMA_DRM,drm-format=NV12", "bt709"},
+    {"DMA_DRM,drm-format=AR24", "sRGB"},
+#endif
+    {"NV12", "bt709"},
+    {"BGRA", "sRGB"},
+  };
+  const GstPadDirection directions[] = { GST_PAD_SINK, GST_PAD_SRC };
+  FakeRga fake = {.available = TRUE };
+  TestConvert test = test_convert_new (&fake);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+  GstBaseTransformClass *klass = GST_BASE_TRANSFORM_GET_CLASS (base);
+  guint i, j;
+
+  g_object_set (base, "fit", TRUE, NULL);
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    g_autofree gchar *text = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=%s,width=1440,height=1080,framerate=30/1", cases[i].format);
+    g_autoptr (GstCaps) plain = caps_from_string (text);
+
+    for (j = 0; j < G_N_ELEMENTS (directions); j++) {
+      GstPadDirection direction = directions[j];
+      g_autoptr (GstCaps) caps = gst_caps_copy (plain);
+      g_autoptr (GstCaps) offers = NULL;
+      guint k;
+
+      gst_caps_set_simple (caps, "colorimetry", G_TYPE_STRING, cases[i].color,
+          "pixel-aspect-ratio", GST_TYPE_FRACTION, j ? 1 : 4, j ? 1 : 3, NULL);
+      offers = klass->transform_caps (base, direction, caps, NULL);
+      fail_if (gst_caps_is_empty (offers));
+      /* Check the preferred offer, its fixation, and fixation when the
+       * peer supplies the same format but omits colorimetry. */
+      for (k = 0; k < 3; k++) {
+        g_autoptr (GstCaps) result = k ? klass->fixate_caps (base, direction,
+            caps, gst_caps_copy (k == 1 ? offers : plain)) :
+            gst_caps_copy_nth (offers, 0);
+        const GstStructure *s = gst_caps_get_structure (result, 0);
+        const gchar *color = gst_structure_get_string (s, "colorimetry");
+        gint n, d;
+
+        fail_unless (g_strcmp0 (color, cases[i].color) == 0,
+            "%s %s %s lost %s", cases[i].format, j ? "reverse" : "forward",
+            k ? "fixation" : "identity", cases[i].color);
+        fail_unless (gst_caps_can_intersect (result, plain));
+        fail_unless (gst_structure_get_fraction (s, "framerate", &n, &d));
+        fail_unless_equals_int (n, 30);
+        fail_unless_equals_int (d, 1);
+        if (direction == GST_PAD_SINK) {
+          fail_unless (gst_structure_get_fraction (s, "pixel-aspect-ratio",
+                  &n, &d));
+          fail_unless_equals_int (n, 1);
+          fail_unless_equals_int (d, 1);
+        } else {
+          fail_if (gst_structure_has_field (s, "pixel-aspect-ratio"));
+        }
+      }
+    }
+  }
   test_convert_clear (&test);
 }
 GST_END_TEST;
@@ -2911,6 +2986,7 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_fit_rectangles_and_pixel_aspect_changes);
   tcase_add_test (test_case, test_fit_full_frame_matches_default_request);
   tcase_add_test (test_case, test_fit_caps_both_directions);
+  tcase_add_test (test_case, test_fit_colorimetry_identity);
   tcase_add_test (test_case, test_fit_refuses_invalid_geometry);
   tcase_add_test (test_case,
       test_rotation_and_crop_fixate_natural_output_dimensions);
