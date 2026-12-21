@@ -10138,6 +10138,51 @@ GST_START_TEST (test_drm_output_keeps_the_input_colorimetry)
 GST_END_TEST;
 #endif
 
+GST_START_TEST (test_layout_beyond_the_integer_range_is_refused)
+{
+  /* Plane geometry whose vertical pitch or byte count only fits a small
+   * buffer once it wraps. None of it describes the memory that arrived. */
+  const struct
+  {
+    GstVideoFormat format;
+    guint n_planes;
+    gsize offsets[3];
+    gint strides[3];
+  } cases[] = {
+    {GST_VIDEO_FORMAT_NV12, 2, {0, -G_GUINT64_CONSTANT (64) * 44739242},
+        {64, 64}},
+    {GST_VIDEO_FORMAT_I420, 3, {0, -G_GUINT64_CONSTANT (64) * 89478484,
+            -G_GUINT64_CONSTANT (2863311424)}, {64, 32, 32}},
+    {GST_VIDEO_FORMAT_BGRA, 1, {0}, {1 << 28}},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    g_autofree gchar *input = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=%s,width=64,height=48,framerate=30/1",
+        gst_video_format_to_string (cases[i].format));
+    guint64 rejected = 0;
+    GstHarness *h;
+
+    gst_object_ref_sink (test.convert);
+    h = gst_harness_new_with_element (GST_ELEMENT (test.convert), "sink", "src");
+    gst_harness_set_propose_allocator (h, gst_object_ref (alloc), NULL);
+    gst_harness_set_caps_str (h, input, "video/x-raw(memory:DMABuf),"
+        "format=NV12,width=64,height=48,framerate=30/1");
+    fail_unless_equals_int (gst_harness_push (h, new_video_buffer (TRUE,
+                cases[i].format, 64, 48, cases[i].n_planes, cases[i].offsets,
+                cases[i].strides, 12288)), GST_FLOW_NOT_NEGOTIATED);
+    fail_unless_equals_int (fake.process_calls, 0);
+    g_object_get (test.convert, "layout-rejections", &rejected, NULL);
+    fail_unless_equals_uint64 (rejected, 1);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+  }
+}
+GST_END_TEST;
+
 static Suite *
 rgaconvert_suite (void)
 {
@@ -10281,6 +10326,7 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_drm_output_keeps_the_input_format);
   tcase_add_test (test_case, test_drm_output_keeps_the_input_colorimetry);
 #endif
+  tcase_add_test (test_case, test_layout_beyond_the_integer_range_is_refused);
   tcase_add_test (test_case,
       test_latency_query_scales_depth_and_honours_direction);
   tcase_add_test (test_case, test_pause_keeps_the_pending_frame_for_eos);

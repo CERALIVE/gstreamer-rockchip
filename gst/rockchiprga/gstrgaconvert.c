@@ -378,6 +378,13 @@ gst_rga_convert_layout_from_buffer (GstBuffer * buffer,
   layout->wstride = layout->stride[0] / pixel_stride;
   layout->hstride = layout->height;
 
+  /* The row and byte counts below would wrap and could then fit a small
+   * buffer. */
+  if (layout->n_planes > 1 && layout->offset[1] > G_MAXINT) {
+    *reason = "chroma plane offset is out of range";
+    return FALSE;
+  }
+
   switch (layout->format) {
     case GST_VIDEO_FORMAT_NV12:
     case GST_VIDEO_FORMAT_NV21:
@@ -431,7 +438,7 @@ gst_rga_convert_layout_from_buffer (GstBuffer * buffer,
         *reason = "packed format unexpectedly has multiple planes";
         return FALSE;
       }
-      layout->required_size = layout->stride[0] * layout->height;
+      layout->required_size = (gsize) layout->stride[0] * layout->height;
       break;
   }
 
