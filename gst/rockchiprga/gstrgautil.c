@@ -154,6 +154,54 @@ gst_rga_video_info_align (const GstVideoInfo * input, GstVideoInfo * aligned,
   return gst_video_info_align (aligned, alignment);
 }
 
+#if GST_CHECK_VERSION(1, 24, 0)
+typedef GstVideoBufferPool GstRgaDmaHeapPool;
+typedef GstVideoBufferPoolClass GstRgaDmaHeapPoolClass;
+
+G_DEFINE_TYPE (GstRgaDmaHeapPool, gst_rga_dma_heap_pool,
+    GST_TYPE_VIDEO_BUFFER_POOL);
+
+/* The elements on both sides configure the pool with the negotiated caps.
+ * Before GStreamer 1.28 the video pool takes DMA_DRM for an opaque format, so
+ * its buffers carry a GstVideoMeta without planes and lose the row pitch.
+ * These surfaces are linear: name the format the fourcc stands for. */
+static gboolean
+gst_rga_dma_heap_pool_set_config (GstBufferPool * pool, GstStructure * config)
+{
+  GstVideoInfoDmaDrm drm_info;
+  GstVideoInfo info;
+  GstCaps *caps;
+  guint size, min, max;
+
+  if (gst_buffer_pool_config_get_params (config, &caps, &size, &min, &max) &&
+      caps && gst_video_is_dma_drm_caps (caps) &&
+      gst_video_info_dma_drm_from_caps (&drm_info, caps) &&
+      drm_info.drm_modifier == 0 &&
+      gst_video_info_dma_drm_to_video_info (&drm_info, &info)) {
+    caps = gst_video_info_to_caps (&info);
+    gst_caps_set_features (caps, 0,
+        gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+    gst_buffer_pool_config_set_params (config, caps, size, min, max);
+    gst_caps_unref (caps);
+  }
+  return GST_BUFFER_POOL_CLASS (gst_rga_dma_heap_pool_parent_class)->set_config
+      (pool, config);
+}
+
+static void
+gst_rga_dma_heap_pool_class_init (GstRgaDmaHeapPoolClass * klass)
+{
+  GST_BUFFER_POOL_CLASS (klass)->set_config = GST_DEBUG_FUNCPTR
+      (gst_rga_dma_heap_pool_set_config);
+}
+
+static void
+gst_rga_dma_heap_pool_init (GstRgaDmaHeapPool * pool)
+{
+  (void) pool;
+}
+#endif
+
 GstBufferPool *
 gst_rga_dma_heap_pool_new (GstObject * owner, GstAllocator * allocator,
     GstCaps * caps, const GstVideoInfo * info, guint * size)
@@ -173,7 +221,12 @@ gst_rga_dma_heap_pool_new (GstObject * owner, GstAllocator * allocator,
   pool_caps = gst_video_info_to_caps (&aligned);
   gst_caps_set_features (pool_caps, 0,
       gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+#if GST_CHECK_VERSION(1, 24, 0)
+  pool = g_object_new (gst_rga_dma_heap_pool_get_type (), NULL);
+  gst_object_ref_sink (pool);
+#else
   pool = gst_video_buffer_pool_new ();
+#endif
   config = gst_buffer_pool_get_config (pool);
   *size = GST_VIDEO_INFO_SIZE (&aligned);
   gst_buffer_pool_config_set_params (config, pool_caps, *size, 2, 0);

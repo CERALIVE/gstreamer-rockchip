@@ -5,6 +5,86 @@ preserves the same outcomes as the retained raw transcripts; a command finishing
 or a failure later being classified as pre-existing does not turn that drill
 into a pass.
 
+## 2026-12-21: `rgaconvert` picture fit on ROCK 5B+ and Orange Pi 5+ [PARTIAL]
+
+Tested `gstreamer-rockchip` `edd88b6a` with `cerastream` `7c4e43b` on
+`7.2.0-ceralive-rk3588` against the released `1.14.4+ceralive.7` and
+`2026.12.0`. Both boards ran the candidate binaries without installing them.
+
+**Sustained SRT: PASS** on all four 31-minute runs, 1440x1080 input to
+3840x2160 H.264 without a preview viewer.
+
+| Board | Rate | Receiver seconds | Video packets | Fallback / dropped / layout rejections |
+|---|---|---:|---:|---|
+| ROCK 5B+ | 60/1 | 1862.933333 | 111776 | 0 / 0 / 0 |
+| ROCK 5B+ | 60000/1001 | 1862.877678 | 111661 | 0 / 0 / 0 |
+| Orange Pi 5+ | 60/1 | 1863.016667 | 111781 | 0 / 0 / 0 |
+| Orange Pi 5+ | 60000/1001 | 1862.877678 | 111661 | 0 / 0 / 0 |
+
+Decoded samples at 2, 930 and 1858 seconds showed 1510x1510 circles with
+480 columns of black (YUV 16/128/128) on each side. Counts are packets, not
+full-file decodes. The first ROCK 60/1 capture lacked encoder summaries and
+was not scored. The table uses the complete rerun.
+
+**Both boards:** at 1920x1080 60/1, SRT produced 755x755 circles with 240
+columns per side from 1440x1080 and 424x424 with 656 per side from 1080x1920.
+All sampled centre rows matched (ROCK 1402/1402, Orange Pi 1404/1404).
+All six raw DMA-BUF cases passed per board, including full-range black at
+0/128/128. Both limited and full-range SRT inputs yielded unknown-range
+output with 16/128/128 bars. **Full-range preservation on network inputs is
+not qualified.**
+
+On each board, 848x480 to 1280x720 gave a 503x503 circle with four black
+columns per side and 356 decoded frames. In a separate raw
+DMA-BUF test, `async-depth` 0 and 1 both worked.
+With a viewer, each board delivered 30 WebCodecs access units at 640x360
+and retained the 755x755 program circle. The 16:9 controls at 1080p and 4K
+had no bars at either rate, but some CPU and memory readings exceeded the
+released ranges. Performance parity is not established.
+
+**SRT publisher loss and portrait return:** both boards restored the 424x424
+circle after black standby. The largest presentation gaps were 2.128 s on
+ROCK and 2.129 s on Orange Pi. Each encoder reset twice during live video,
+once per colour label change (`0:3:0:0` to `bt709` and back). Size, rate
+and pixel aspect stayed at 1920x1080, 60/1 and 1/1. The released build
+skipped black standby, had no live resets and stretched the returning picture.
+
+**RTMP delivery: FAIL.** On ROCK the released build failed the same way.
+In five matched trials per build, the video switch rejected all 270 buffers
+per trial as late, so none reached the encoder. Joining later delivered only
+five frames in 4.017 s on each build. An earlier single ROCK comparison gave
+70 frames on the released build and none on the candidate; the matched trials
+did not reproduce that difference. On Orange Pi, from 1440x1080, the candidate
+delivered 3 limited-range and 9 full-range frames. The released build
+delivered 70 limited-range frames in 5.017 s and timed out on full range.
+Later matched Orange Pi trials (five per build at each join time) did not
+reproduce that difference. Neither build delivered any frames. Early joins
+reached end of stream before media arrived. On delayed joins, the switch
+rejected every buffer as late (286 to 301 per trial), the same timing fault
+seen on ROCK. Both portrait inputs timed out on both builds.
+
+**Startup:** on both boards, every 16:9 control delivered its first receiver
+bytes later than any released sample. The cause was traced on ROCK only:
+slower 1080p60 SRT startup comes from an engine change outside this plugin.
+With the released plugin, the engine's 825 ms
+upstream latency setting plus a 200 ms switch timeout caused the switch to
+discard early frames. Median time from Start to first receiver bytes rose
+by 650 ms on first Start and 740 ms on second Start. Each subsequent fit
+step added at most 20 ms to either median. Swapping only the plugin with
+`7c4e43b` changed those medians by -10 ms and +5 ms respectively.
+
+**Other limits:** on both boards, 852x480 output failed with zero bytes on
+the candidate and the released build. Both also rejected tight input strides
+of 424 pixels (NV12) and 852 pixels (YUY2).
+
+ROCK fitted a portrait Osmo JPEG upright. Live USB to HDMI and back delivered
+408 frames at 1080p30, and both picture-in-picture orders decoded 159 frames
+each. HDMI was nearly black and the USB camera supplied its own bars. Orange
+Pi had no HDMI signal or USB camera, so neither physical input, switching
+nor picture-in-picture ran there. **Neither board qualified physical camera
+replug, a 4:3 camera in picture-in-picture or HDMI bypass.** Both boards
+finished idle with installed files and configuration unchanged.
+
 ## 2026-09-19 — C6b: d5 green on Rock, perf BLOCKED, async one-board
 
 Rock 5B+ `ceralive2`, `7.2.0-ceralive-rk3588`, `librga2-ceralive

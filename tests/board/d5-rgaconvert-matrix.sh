@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rgaconvert conversion matrix: {CSC, scale, crop, rotate} x representative
+# rgaconvert conversion matrix: {CSC, scale, crop, rotate, fit} x representative
 # format pairs, each cell scored as PSNR against a software reference that
 # performs the SAME operation on the SAME source frame.
 #
@@ -163,6 +163,7 @@ run_cell() {
 	local input_colorimetry=",colorimetry=bt709"
 	local parser_colorimetry=""
 	local output_colorimetry=bt709
+	local output_par=""
 	local label="$operation-$in_format-to-$out_format"
 	local reference_filter="videoconvert" out_w out_h
 	local hw_log="$REPORT_DIR/$label.hw.log"
@@ -188,6 +189,17 @@ run_cell() {
 		rotate)
 			out_w=$SRC_HEIGHT out_h=$SRC_WIDTH
 			reference_filter="videoflip method=clockwise ! videoconvert"
+			;;
+		fit|fit-sides|fit-thin)
+			# Square pixels on both legs: 60 rows, 160 columns or 32
+			# columns per side. The last cell needs a rotated canvas.
+			case "$operation" in
+				fit) out_w=640 out_h=480 ;;
+				fit-sides) out_w=1600 out_h=720 ;;
+				fit-thin) out_w=1344 out_h=720 ;;
+			esac
+			output_par=",pixel-aspect-ratio=1/1"
+			reference_filter="videoscale add-borders=true"
 			;;
 		*)
 			echo "FAIL: unknown matrix operation: $operation"
@@ -221,7 +233,7 @@ run_cell() {
 		return 1
 	fi
 
-	if ! d5_gst_ssh "timeout 60 gst-launch-1.0 -e filesrc location='$remote_input' ! rawvideoparse format=$parse_format width=$SRC_WIDTH height=$SRC_HEIGHT framerate=1/1 $parser_colorimetry ! video/x-raw,format=$in_format,width=$SRC_WIDTH,height=$SRC_HEIGHT$input_colorimetry ! $reference_filter ! video/x-raw,format=$out_format,width=$out_w,height=$out_h,colorimetry=$output_colorimetry ! filesink location='$remote_scratch/$label.ref.raw'" \
+	if ! d5_gst_ssh "timeout 60 gst-launch-1.0 -e filesrc location='$remote_input' ! rawvideoparse format=$parse_format width=$SRC_WIDTH height=$SRC_HEIGHT framerate=1/1 $parser_colorimetry ! video/x-raw,format=$in_format,width=$SRC_WIDTH,height=$SRC_HEIGHT$input_colorimetry$output_par ! $reference_filter ! video/x-raw,format=$out_format,width=$out_w,height=$out_h,colorimetry=$output_colorimetry$output_par ! filesink location='$remote_scratch/$label.ref.raw'" \
 		>"$ref_log" 2>&1; then
 		record_cell "$operation" "$in_format" "$out_format" "$out_w" "$out_h" \
 			FAIL n/a n/a n/a n/a 'software reference pipeline failed'
@@ -275,6 +287,9 @@ for operation in csc scale crop rotate; do
 	for pair in NV12:NV16 NV16:NV12 BGR:NV12; do
 		run_cell "$operation" "${pair%%:*}" "${pair##*:}" || result=1
 	done
+done
+for operation in fit fit-sides fit-thin; do
+	run_cell "$operation" NV12 NV12 || result=1
 done
 
 printf '\n== conversion matrix ==\n'

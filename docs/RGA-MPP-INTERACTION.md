@@ -27,6 +27,7 @@ share a single availability decision and a single health table:
 | `mppvideodec` output conversion | im2d `improcess`; legacy `c_RkRgaBlit` only under `GST_MPP_RGA_LEGACY_BLIT=1` | `decode-convert` |
 | `mppjpegdec` output conversion | im2d `improcess`; legacy `c_RkRgaBlit` only under `GST_MPP_RGA_LEGACY_BLIT=1` | `jpeg-convert` |
 | `rgaconvert` | im2d `improcess` | `rgaconvert` |
+| `rgaconvert` fit helpers | im2d `improcess` | `rgaconvert-bar`, `rgaconvert-reduce`, `rgaconvert-rotate-canvas` |
 | `rgacompositor` primary copy/scale | im2d `improcess` | `rgacompositor-copy` |
 | `rgacompositor` secondary BGRA pre-scale, when needed | im2d `improcess` | `rgacompositor-copy` (separate BGRA/BGRA health tuple) |
 | `rgacompositor` secondary blend | geometry-aware im2d `improcess` composite | `rgacompositor` |
@@ -60,6 +61,47 @@ conversions.
 
 The MPP plugin compiles without the im2d operation; `rockchiprga` enables it in
 its own DSO via `-DGST_MPP_RGA_ENABLE_IM2D`. Both link the same sources.
+
+## Fitting a picture
+
+`rgaconvert fit=true` [EXISTS, hardware NOT-RUN] keeps the whole cropped
+picture after rotation. The default `false` still stretches to fill the
+negotiated output. Set the property in NULL or READY. Use one linear DMA-BUF
+per side, NV12 or BGRA output, even canvas dimensions from 68 to 4096 and
+`pixel-aspect-ratio=1/1` on output. Input pixel aspect defaults to 1/1.
+`gst_rga_convert_fit_picture()` rounds to even and centers on even offsets.
+A gap strictly below two pixels fills the frame. Exactly two spare pixels go
+on the right or bottom.
+
+`fit_plan_jobs()` checks every job before the first submission. Rectangles
+need even coordinates and dimensions, at least 68 by 2 pixels. Strides are
+in pixels: multiples of 16 for NV12 and RGB24, 8 for packed 16-bit inputs
+and 4 for BGRA/RGBA. Use padded video metadata, not a wider visible picture:
+1080 and 606 pixels can use NV12 pitches of 1088 and 608. Fit never stages
+system memory, even in debug mode.
+
+1. `fit_black_tile()` writes only a private 512 by 512 source. NV12 uses
+   luma 16 for limited range or 0 for full range and chroma 128. If the
+   output states no range, a YUV input's range decides, because RGA copies
+   YUV to YUV without converting it; otherwise the bars are limited range.
+   BGRA uses opaque black. Reuse the tile until its format or range changes,
+   but copy every bar on every frame.
+2. `fit_reduce()` adds one NV12 pass when a reduction exceeds 8x on either
+   rotated axis. Each pass must fit the 1/8 to 8 scale limits. A direct
+   enlargement over 8x still gets the backend's original answer, not a
+   workaround or retry. For example, 2160x3840 to 360x640 takes one job;
+   in 640x360 the same picture uses 270x480 before reaching 202x360.
+3. Draw the picture. For side bars below 68 pixels, the preceding jobs
+   build a clockwise scratch canvas with horizontal bars. Rotate that
+   canvas back as the last job. Only this last job, or the picture when
+   there is no rotation back, may use `async-depth=1`.
+
+`gst_rga_convert_transform()` stops on the first failed job or intervening
+flush. The pending frame retains scratch through terminal fence completion,
+including quarantine. Host checks inspect tile bytes and requests, not
+hardware output. The d5 NV12 fit cells compare 60-row, 160-column and
+32-column bars against a square-pixel reference. Earlier d5 results do not
+qualify those cells.
 
 ## Compositor pattern contract
 
@@ -714,6 +756,12 @@ allocates a buffer RGA can address. This is distinct from, and must not be
 confused with, the MPP encoder's own 1080→1088 alignment, which remains its own
 runtime contract.
 
+With DMA_DRM caps the neighbours configure these pools with the fourcc, and
+GStreamer before 1.28 then attaches a `GstVideoMeta` without planes. The pools
+therefore replace linear DMA_DRM caps with the plain format, so every buffer
+keeps its plane offsets and padded pitch. Without that, `rgaconvert` refused
+its own DMA_DRM output buffers on GStreamer 1.26.
+
 `rgacompositor` always selects that same shared dma-heap allocator for its
 output pool. It cannot write through a system-memory allocation and has no
 debug staging path. The one-input case is different: when only `sink_0` has a
@@ -790,7 +838,7 @@ would miss frame deadlines silently.
 - **Caps** exclude 10-bit formats entirely.
 - **Per buffer**, a system-memory input or output is refused with
   `GST_FLOW_NOT_NEGOTIATED` unless `GST_MPP_ALLOW_CPU_COPY=1` permits DMA-BUF
-  staging; a staged frame increments `conversion-fallback-frames` once.
+  staging with fit off; a staged frame increments `conversion-fallback-frames` once.
 
 ### `rgacompositor` — two inputs, no CPU substitute
 

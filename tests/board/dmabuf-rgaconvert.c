@@ -100,6 +100,16 @@ configure_operation (GstElement * dut, const char *operation)
     g_object_set (dut, "rotation", 90, NULL);
     return TRUE;
   }
+  if (strcmp (operation, "fit") == 0 || strcmp (operation, "fit-sides") == 0 ||
+      strcmp (operation, "fit-thin") == 0) {
+    gboolean enabled = FALSE;
+
+    if (!g_object_class_find_property (G_OBJECT_GET_CLASS (dut), "fit"))
+      return FALSE;
+    g_object_set (dut, "fit", TRUE, NULL);
+    g_object_get (dut, "fit", &enabled, NULL);
+    return enabled;
+  }
   return FALSE;
 }
 
@@ -210,6 +220,12 @@ main (int argc, char **argv)
 
   input_caps = video_caps (input_format, input_width, input_height);
   output_caps = video_caps (output_format, output_width, output_height);
+  if (g_str_has_prefix (operation, "fit")) {
+    gst_caps_set_simple (input_caps, "pixel-aspect-ratio", GST_TYPE_FRACTION,
+        1, 1, NULL);
+    gst_caps_set_simple (output_caps, "pixel-aspect-ratio", GST_TYPE_FRACTION,
+        1, 1, NULL);
+  }
   g_object_set (source, "caps", input_caps, "format", GST_FORMAT_TIME, NULL);
   g_object_set (filter, "caps", output_caps, NULL);
   g_object_set (identity, "signal-handoffs", TRUE, "silent", TRUE, NULL);
