@@ -35,7 +35,8 @@ output with 16/128/128 bars. **Full-range preservation on network inputs is
 not qualified.**
 
 On each board, 848x480 to 1280x720 gave a 503x503 circle with four black
-columns per side and 356 decoded frames. Both `async-depth` 0 and 1 worked.
+columns per side and 356 decoded frames. In a separate raw
+DMA-BUF test, `async-depth` 0 and 1 both worked.
 With a viewer, each board delivered 30 WebCodecs access units at 640x360
 and retained the 755x755 program circle. The 16:9 controls at 1080p and 4K
 had no bars at either rate, but some CPU and memory readings exceeded the
@@ -51,12 +52,18 @@ skipped black standby, had no live resets and stretched the returning picture.
 **RTMP delivery: FAIL.** On ROCK the released build failed the same way.
 In five matched trials per build, the video switch rejected all 270 buffers
 per trial as late, so none reached the encoder. Joining later delivered only
-five frames in 4.017 s on each build. On Orange Pi the candidate delivered
-only 3 limited-range and 9 full-range frames from 1440x1080. Both portrait
+five frames in 4.017 s on each build. An earlier single ROCK comparison gave
+70 frames on the released build and none on the candidate; the matched trials
+did not reproduce that difference. On Orange Pi, from 1440x1080, the candidate
+delivered 3 limited-range and 9 full-range frames. The released build
+delivered 70 limited-range frames in 5.017 s and timed out on full range. No
+matched trials ran there, so that difference is unexplained. Both portrait
 inputs timed out on both builds.
 
-**Startup on ROCK only:** slower 1080p60 SRT startup traced to an engine
-change outside this plugin. With the released plugin, the engine's 825 ms
+**Startup:** on both boards, every 16:9 control delivered its first receiver
+bytes later than any released sample. The cause was traced on ROCK only:
+slower 1080p60 SRT startup comes from an engine change outside this plugin.
+With the released plugin, the engine's 825 ms
 upstream latency setting plus a 200 ms switch timeout caused the switch to
 discard early frames. Median time from Start to first receiver bytes rose
 by 650 ms on first Start and 740 ms on second Start. Each subsequent fit
