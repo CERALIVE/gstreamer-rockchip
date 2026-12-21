@@ -10027,6 +10027,73 @@ GST_START_TEST (test_frame_before_negotiation_is_refused_in_async_mode)
 }
 GST_END_TEST;
 
+#if GST_CHECK_VERSION(1, 24, 0)
+/* Negotiate one frame through a harness whose peer offers these caps, and
+ * return the caps that reached it. */
+static GstStructure *
+negotiated_output (FakeRga * fake, GstVideoFormat format, const gchar * input,
+    const gchar * offered)
+{
+  TestConvert test = test_convert_new (fake);
+  TestDmaAllocator *alloc = fit_allocator (&test);
+  g_autoptr (GstCaps) caps = NULL;
+  GstStructure *output;
+  GstHarness *h;
+
+  gst_object_ref_sink (test.convert);
+  h = gst_harness_new_with_element (GST_ELEMENT (test.convert), "sink", "src");
+  gst_harness_set_propose_allocator (h, gst_object_ref (alloc), NULL);
+  gst_harness_set_caps_str (h, input, offered);
+  fail_unless_equals_int (gst_harness_push (h,
+          standard_buffer (format, 640, 480)), GST_FLOW_OK);
+  gst_buffer_unref (gst_harness_pull (h));
+  caps = gst_pad_get_current_caps (h->sinkpad);
+  output = gst_structure_copy (gst_caps_get_structure (caps, 0));
+  gst_harness_teardown (h);
+  test_convert_clear (&test);
+  return output;
+}
+
+GST_START_TEST (test_drm_output_keeps_the_input_format)
+{
+  /* The peer takes more than one fourcc. A frame it can take as it is must
+   * not be converted, whatever the order of the list. */
+  const struct
+  {
+    GstVideoFormat format;
+    const gchar *input, *offered, *drm_format;
+  } cases[] = {
+    {GST_VIDEO_FORMAT_NV12, "format=NV12", "{NV16,NV12}", "NV12"},
+    {GST_VIDEO_FORMAT_NV12, "format=DMA_DRM,drm-format=NV12", "{NV16,NV12}",
+        "NV12"},
+    {GST_VIDEO_FORMAT_NV16, "format=NV16", "{NV12,NV16}", "NV16"},
+    {GST_VIDEO_FORMAT_I420, "format=I420", "{NV12,YU12}", "YU12"},
+    {GST_VIDEO_FORMAT_BGRA, "format=BGRA", "{NV12,AR24}", "AR24"},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS};
+    g_autofree gchar *input = g_strdup_printf ("video/x-raw(memory:DMABuf),%s,"
+        "width=640,height=480,framerate=30/1", cases[i].input);
+    g_autofree gchar *offered = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=DMA_DRM,drm-format=%s,width=640,height=480,framerate=30/1",
+        cases[i].offered);
+    GstStructure *output = negotiated_output (&fake, cases[i].format, input,
+        offered);
+
+    fail_unless_equals_string (gst_structure_get_string (output, "drm-format"),
+        cases[i].drm_format);
+    fail_unless_equals_int (fake.process_calls, 1);
+    fail_unless_equals_int (fake.last_request.src_format,
+        expected_rga_format (cases[i].format));
+    fail_unless_equals_int (fake.last_request.dst_format,
+        expected_rga_format (cases[i].format));
+    gst_structure_free (output);
+  }
+}
+GST_END_TEST;
+#endif
+
 static Suite *
 rgaconvert_suite (void)
 {
@@ -10166,6 +10233,9 @@ rgaconvert_suite (void)
       test_failed_reaper_start_is_retried_by_the_next_escape);
   tcase_add_test (test_case,
       test_frame_before_negotiation_is_refused_in_async_mode);
+#if GST_CHECK_VERSION(1, 24, 0)
+  tcase_add_test (test_case, test_drm_output_keeps_the_input_format);
+#endif
   tcase_add_test (test_case,
       test_latency_query_scales_depth_and_honours_direction);
   tcase_add_test (test_case, test_pause_keeps_the_pending_frame_for_eos);

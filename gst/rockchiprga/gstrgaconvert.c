@@ -909,8 +909,9 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
         (GST_VIDEO_INFO_FORMAT (&info));
 
 #if GST_CHECK_VERSION(1, 24, 0)
-    if (gst_rga_convert_negotiation_kind (othercaps, 0, fit) ==
-        GST_RGA_MEMORY_DMA_DRM) {
+    /* The peer may still offer a list of fourccs. */
+    if (g_strcmp0 (gst_structure_get_string (output, "format"),
+            "DMA_DRM") == 0) {
       guint32 fourcc = gst_video_dma_drm_fourcc_from_format
           (GST_VIDEO_INFO_FORMAT (&info));
       gchar *drm_format = gst_video_dma_drm_fourcc_to_string (fourcc, 0);
