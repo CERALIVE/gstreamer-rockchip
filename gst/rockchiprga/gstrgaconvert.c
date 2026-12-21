@@ -2010,7 +2010,8 @@ fit_reduce (GstRgaConvert * self, FitPlan * plan, FitJob * picture,
 /* Only this immutable source is CPU-written. The output and both scratch
  * surfaces stay in DMA throughout, even with debug staging enabled. */
 static gint
-fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * out)
+fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * in,
+    const GstVideoInfo * out)
 {
   GstVideoFormat format = GST_VIDEO_INFO_FORMAT (out);
   GstVideoColorRange range = out->colorimetry.range;
@@ -2019,11 +2020,16 @@ fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * out)
   g_autoptr (GstBuffer) old = NULL;
   gint fd;
 
+  /* An output that states no range holds what the picture brings: the levels
+   * of a YUV input, which RGA copies to YUV unchanged. RGB input is converted
+   * to limited range by default, and limited is what YUV video means when
+   * neither side says. */
+  if (range == GST_VIDEO_COLOR_RANGE_UNKNOWN && GST_VIDEO_INFO_IS_YUV (in))
+    range = in->colorimetry.range;
+  if (range == GST_VIDEO_COLOR_RANGE_UNKNOWN)
+    range = GST_VIDEO_COLOR_RANGE_16_235;
   if (format == GST_VIDEO_FORMAT_BGRA)
     range = GST_VIDEO_COLOR_RANGE_0_255;
-  else if (range != GST_VIDEO_COLOR_RANGE_0_255 &&
-      range != GST_VIDEO_COLOR_RANGE_16_235)
-    return -1;
   g_mutex_lock (&self->lock);
   if (self->black && self->black_format == format && self->black_range == range)
     plan->tile = gst_buffer_ref (self->black);
@@ -2097,7 +2103,7 @@ fit_plan_jobs (GstRgaConvert * self, FitPlan * plan, FitJob picture,
   gint right = r->dst_width - x - w, bottom = r->dst_height - y - h;
 
   if (right || bottom) {
-    gint tile = fit_black_tile (self, plan, output);
+    gint tile = fit_black_tile (self, plan, input, output);
 
     if (tile < 0)
       return FALSE;

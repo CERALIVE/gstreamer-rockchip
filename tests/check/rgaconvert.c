@@ -3789,6 +3789,20 @@ GST_START_TEST (test_fit_even_side_bars_at_rga_minimum)
 }
 GST_END_TEST;
 
+/* Every byte of the 512 by 512 NV12 tile the bars are copied from. */
+static void
+check_nv12_tile (const GstMppRgaIm2dRequest * bar, guint8 luma)
+{
+  const gint size = 512 * 512 * 3 / 2;
+  g_autofree guint8 *bytes = g_malloc (size);
+
+  fail_unless_equals_int (bar->src_format, RK_FORMAT_YCbCr_420_SP);
+  fail_unless_equals_int (pread (bar->src_fd, bytes, size, 0), size);
+  for (gint k = 0; k < size; k++)
+    if (bytes[k] != (k < 512 * 512 ? luma : 128))
+      fail ("tile byte %d = %u, luma should be %u", k, bytes[k], luma);
+}
+
 GST_START_TEST (test_fit_repaints_black_and_replaces_tile_on_color_change)
 {
   FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
@@ -3855,17 +3869,140 @@ GST_START_TEST (test_fit_repaints_black_and_replaces_tile_on_color_change)
     }
   }
   {
+    /* An output that states no range is painted too, here in limited range. */
     g_autoptr (GstBuffer) output = new_nv12_buffer (TRUE, 1920, 1080, 1920, 1088);
+    GstMppRgaIm2dRequest *bar = fake.jobs;
     guint before = fake.process_calls;
+    guint tiles = allocator->tiles;
 
+    fake.job_count = 0;
     set_convert_caps (test.convert, "video/x-raw,format=NV12,width=1080,"
         "height=1920", "video/x-raw,format=NV12,width=1920,height=1080,"
         "colorimetry=0:3:5:1");
     fail_unless_equals_int (GST_BASE_TRANSFORM_GET_CLASS (test.convert)->transform
-        (GST_BASE_TRANSFORM (test.convert), input, output), GST_FLOW_NOT_NEGOTIATED);
-    fail_unless_equals_int (fake.process_calls, before);
+        (GST_BASE_TRANSFORM (test.convert), input, output), GST_FLOW_OK);
+    fail_unless_equals_int (fake.process_calls, before + 3);
+    fail_unless_equals_int (fake.job_count, 3);
+    check_job (bar, 0, 0, 656, 1080);
+    check_job (bar + 1, 1264, 0, 656, 1080);
+    check_job (bar + 2, 656, 0, 608, 1080);
+    fail_unless_equals_int (allocator->tiles, tiles + 1);
+    for (i = 0; i < 2; i++) {
+      check_bar_source (bar + i, allocator);
+      check_nv12_tile (bar + i, 16);
+    }
   }
   test_convert_clear (&test);
+}
+GST_END_TEST;
+
+static GstBuffer *
+new_bgra_buffer (guint width, guint height)
+{
+  /* Fit takes BGRA with a pitch in multiples of four pixels. */
+  gsize offsets[GST_VIDEO_MAX_PLANES] = { 0 };
+  gint strides[GST_VIDEO_MAX_PLANES] = { GST_ROUND_UP_4 (width) * 4 };
+
+  return new_video_buffer (TRUE, GST_VIDEO_FORMAT_BGRA, width, height, 1,
+      offsets, strides, strides[0] * height);
+}
+
+GST_START_TEST (test_fit_paints_bars_when_the_output_states_no_range)
+{
+  /* The first case is a 1440x1080 decoder frame on the board: both sides
+   * leave the range out. The bars have the levels the picture carries. */
+  const struct
+  {
+    const gchar *input, *output;
+    guint8 luma;
+  } cases[] = {
+    {"NV12,colorimetry=0:3:0:0", "0:3:0:0", 16},
+    {"NV12,colorimetry=2:3:0:0", "0:3:0:0", 16},
+    {"NV12,colorimetry=1:3:0:0", "0:3:0:0", 0},
+    {"BGRA,colorimetry=sRGB", "0:3:0:0", 16},
+    /* A range the output states wins over the input's. */
+    {"NV12,colorimetry=1:3:0:0", "2:3:0:0", 16},
+    {"NV12,colorimetry=0:3:0:0", "1:3:0:0", 0},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    gboolean rgb = g_str_has_prefix (cases[i].input, "BGRA");
+    g_autoptr (GstBuffer) input = rgb ? new_bgra_buffer (1440, 1080) :
+        new_nv12_buffer (TRUE, 1440, 1080, 1440, 1088);
+    g_autoptr (GstBuffer) output = new_nv12_buffer (TRUE, 1920, 1080, 1920, 1080);
+    g_autofree gchar *src = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=%s,width=1440,height=1080,pixel-aspect-ratio=1/1", cases[i].input);
+    g_autofree gchar *dst = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=NV12,width=1920,height=1080,pixel-aspect-ratio=1/1,"
+        "colorimetry=%s", cases[i].output);
+    const GstMppRgaIm2dRequest *picture = &fake.jobs[2];
+
+    if (!rgb)
+      fail_unless_equals_uint64 (gst_buffer_get_video_meta (input)->offset[1],
+          1566720);
+    fail_unless_equals_uint64 (gst_buffer_get_video_meta (output)->offset[1],
+        2073600);
+    g_object_set (test.convert, "fit", TRUE, NULL);
+    set_convert_caps (test.convert, src, dst);
+    fail_unless_equals_int (GST_BASE_TRANSFORM_GET_CLASS (test.convert)->transform
+        (GST_BASE_TRANSFORM (test.convert), input, output), GST_FLOW_OK);
+    fail_unless_equals_int (fake.job_count, 3);
+    check_job (&fake.jobs[0], 0, 0, 240, 1080);
+    check_job (&fake.jobs[1], 1680, 0, 240, 1080);
+    check_job (picture, 240, 0, 1440, 1080);
+    fail_unless_equals_int (picture->src_fd,
+        gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (input, 0)));
+    fail_unless_equals_int (picture->src_wstride, 1440);
+    fail_unless_equals_int (picture->src_hstride, rgb ? 1080 : 1088);
+    fail_unless_equals_int (picture->dst_fd,
+        gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (output, 0)));
+    fail_unless_equals_int (picture->dst_wstride, 1920);
+    fail_unless_equals_int (picture->dst_hstride, 1080);
+    /* Equal colorimetry is no conversion, even when it leaves fields out. */
+    if (i == 0)
+      fail_if (picture->csc_fallback);
+    fail_unless_equals_int (alloc->tiles, 1);
+    check_nv12_tile (&fake.jobs[0], cases[i].luma);
+    fail_unless_equals_int (fake.jobs[1].src_fd, fake.jobs[0].src_fd);
+    test_convert_clear (&test);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_fit_plans_every_job_without_a_stated_range)
+{
+  /* The extra reduction, the rotated canvas and an RGB output leave nothing
+   * else that needs a range. */
+  for (guint bgra = 0; bgra < 2; bgra++) {
+    FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    g_autoptr (GstBuffer) input = new_nv12_buffer (TRUE, 2880, 2880, 2880, 2880);
+    g_autoptr (GstBuffer) output = bgra ? new_bgra_buffer (386, 320) : NULL;
+    g_autofree gchar *dst = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=%s,width=386,height=320", bgra ? "BGRA,colorimetry=sRGB" :
+        "NV12,colorimetry=0:3:0:0");
+    guint64 fallbacks = 0;
+
+    if (!output)
+      output = new_nv12_buffer (TRUE, 386, 320, 400, 320);
+    g_object_set (test.convert, "fit", TRUE, NULL);
+    set_convert_caps (test.convert, "video/x-raw(memory:DMABuf),format=NV12,"
+        "width=2880,height=2880,colorimetry=0:3:0:0", dst);
+    fail_unless_equals_int (GST_BASE_TRANSFORM_GET_CLASS (test.convert)->transform
+        (GST_BASE_TRANSFORM (test.convert), input, output), GST_FLOW_OK);
+    fail_unless_equals_int (fake.job_count, 5);
+    check_bar_source (&fake.jobs[0], alloc);
+    check_bar_source (&fake.jobs[1], alloc);
+    check_job (&fake.jobs[4], 0, 0, 386, 320);
+    /* Only YUV to RGB needs a matrix; librga's default is used and counted. */
+    g_object_get (test.convert, "csc-fallback-frames", &fallbacks, NULL);
+    fail_unless_equals_uint64 (fallbacks, bgra);
+    test_convert_clear (&test);
+  }
 }
 GST_END_TEST;
 
@@ -10355,6 +10492,9 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_fit_refuses_invalid_geometry);
   tcase_add_test (test_case, test_fit_even_side_bars_at_rga_minimum);
   tcase_add_test (test_case, test_fit_repaints_black_and_replaces_tile_on_color_change);
+  tcase_add_test (test_case,
+      test_fit_paints_bars_when_the_output_states_no_range);
+  tcase_add_test (test_case, test_fit_plans_every_job_without_a_stated_range);
   tcase_add_test (test_case, test_fit_reduction_boundary_and_rotated_scale);
   tcase_add_test (test_case, test_fit_reduce_only_picture_fence);
   tcase_add_test (test_case, test_fit_direct_request_lists);

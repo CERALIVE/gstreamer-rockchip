@@ -81,9 +81,11 @@ and 4 for BGRA/RGBA. Use padded video metadata, not a wider visible picture:
 system memory, even in debug mode.
 
 1. `fit_black_tile()` writes only a private 512 by 512 source. NV12 uses
-   luma 16 for limited range or 0 for full range and chroma 128. Unknown
-   NV12 range cannot supply a bar. BGRA uses opaque black. Reuse the tile
-   until its format or range changes, but copy every bar on every frame.
+   luma 16 for limited range or 0 for full range and chroma 128. If the
+   output states no range, a YUV input's range decides, because RGA copies
+   YUV to YUV without converting it; otherwise the bars are limited range.
+   BGRA uses opaque black. Reuse the tile until its format or range changes,
+   but copy every bar on every frame.
 2. `fit_reduce()` adds one NV12 pass when a reduction exceeds 8x on either
    rotated axis. Each pass must fit the 1/8 to 8 scale limits. A direct
    enlargement over 8x still gets the backend's original answer, not a
