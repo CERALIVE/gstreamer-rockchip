@@ -1607,7 +1607,7 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
   GstBaseTransformClass *parent = GST_BASE_TRANSFORM_CLASS (parent_class);
   GstBuffer *output = NULL;
   GstFlowReturn ret;
-  gboolean enabled, prepared;
+  gboolean enabled;
 
   gst_rga_convert_reap (self, FALSE);
   ret = parent->submit_input_buffer (transform, is_discont, input);
@@ -1638,8 +1638,7 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
   self->custom_output = TRUE;
   g_mutex_unlock (&self->lock);
   ret = parent->prepare_output_buffer (transform, input, &output);
-  prepared = ret == GST_FLOW_OK;
-  if (prepared && output) {
+  if (ret == GST_FLOW_OK && output) {
     ret = gst_rga_convert_transform (transform, input, output);
     if (ret == GST_FLOW_OK) {
       g_mutex_lock (&self->lock);
@@ -1650,11 +1649,12 @@ gst_rga_convert_submit_input_buffer (GstBaseTransform * transform,
     }
   }
   if (ret != GST_FLOW_OK) {
-    /* Neither a refused output buffer nor a failed bar reaches
-     * generate_output. Leave the previous completed frame available for the
-     * next submission or EOS. */
+    /* A failed input never reaches generate_output. Leave the previous
+     * completed frame available for the next submission or EOS. Outside fit
+     * mode a failed async submission turns async off instead, and the next
+     * input or event drains that frame from ready. */
     g_mutex_lock (&self->lock);
-    if ((self->fit || !prepared) && !self->pending) {
+    if ((self->fit || !self->async_disabled) && !self->pending) {
       self->pending = self->ready;
       self->ready = NULL;
     }

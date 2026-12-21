@@ -10183,6 +10183,42 @@ GST_START_TEST (test_layout_beyond_the_integer_range_is_refused)
 }
 GST_END_TEST;
 
+GST_START_TEST (test_refused_frame_keeps_the_waiting_one_with_fit_off)
+{
+  /* Frame 0 waits when an input that does not match the negotiated layout is
+   * refused, twice in a row. Frame 0 must still come out, ahead of the next
+   * good frame. */
+  const gsize offsets[][GST_VIDEO_MAX_PLANES] = {
+    {0, 336 * 320}, {0, -G_GUINT64_CONSTANT (320)}
+  };
+  const gint strides[][GST_VIDEO_MAX_PLANES] = { {336, 336}, {320, 320} };
+  const guint widths[] = { 336, 320 };
+
+  for (guint i = 0; i < G_N_ELEMENTS (widths); i++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .async_supported = TRUE, .async_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    GstHarness *h = refusal_harness (&test, fit_allocator (&test), FALSE);
+    const guint order[] = { 0, 2 };
+
+    fail_unless_equals_int (push_second (h, 0, NULL), GST_FLOW_OK);
+    for (guint k = 0; k < 2; k++)
+      fail_unless_equals_int (gst_harness_push (h, new_video_buffer (TRUE,
+                  GST_VIDEO_FORMAT_NV12, widths[i], 320, 2, offsets[i],
+                  strides[i], 336 * 320 * 3 / 2)), GST_FLOW_NOT_NEGOTIATED);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 0);
+    fail_unless_equals_int (push_second (h, 2, NULL), GST_FLOW_OK);
+    fail_unless_equals_int (gst_harness_buffers_in_queue (h), 1);
+    fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+    pull_seconds (h, order, G_N_ELEMENTS (order));
+    fail_unless_equals_int (fake.process_async_calls, 2);
+    gst_harness_teardown (h);
+    test_convert_clear (&test);
+    fail_unless_fences_closed (&fake);
+  }
+}
+GST_END_TEST;
+
 static Suite *
 rgaconvert_suite (void)
 {
@@ -10327,6 +10363,8 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_drm_output_keeps_the_input_colorimetry);
 #endif
   tcase_add_test (test_case, test_layout_beyond_the_integer_range_is_refused);
+  tcase_add_test (test_case,
+      test_refused_frame_keeps_the_waiting_one_with_fit_off);
   tcase_add_test (test_case,
       test_latency_query_scales_depth_and_honours_direction);
   tcase_add_test (test_case, test_pause_keeps_the_pending_frame_for_eos);
