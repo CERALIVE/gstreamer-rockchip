@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib/gstdio.h>
+#include <gmodule.h>
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
@@ -352,13 +353,30 @@ fake_device_open (const char *path, int flags, ...)
   return dup (fake_device_fd);
 }
 
+/* librga releases differ in whether they export improcessOpt. A test can
+ * decide the answer instead of taking the installed library's. */
+static gboolean symbol_forced;
+static gpointer forced_symbol;
+
+static gboolean
+fake_module_symbol (GModule * module, const gchar * name, gpointer * symbol)
+{
+  fail_unless_equals_string (name, "improcessOpt");
+  if (!symbol_forced)
+    return g_module_symbol (module, name, symbol);
+  *symbol = forced_symbol;
+  return forced_symbol != NULL;
+}
+
 /* Exercise the real im2d submission below the injected hardware probe. */
 #undef GST_CAT_DEFAULT
+#define g_module_symbol fake_module_symbol
 #define ioctl fake_sync_ioctl
 #define open(...) fake_device_open (__VA_ARGS__)
 #define gst_mpp_rga_tuple_should_try observe_admission
 #include "../../gst/rockchipmpp/gstmpprgabackend.c"
 #undef gst_mpp_rga_tuple_should_try
+#undef g_module_symbol
 #undef ioctl
 #undef open
 #undef GST_CAT_DEFAULT
@@ -5668,20 +5686,45 @@ GST_END_TEST;
 
 GST_START_TEST (test_backend_resolves_improcess_opt_from_the_runtime)
 {
+  /* First whatever the installed librga answers, then a library with the
+   * symbol and one without. With it, blits take the interpolation and can run
+   * asynchronously. Without it they still run, synchronously, through the
+   * seven-argument call. */
+  rga_buffer_t src = wrapbuffer_fd_t (11, 64, 48, 80, 48, RK_FORMAT_YCbCr_420_SP);
+  rga_buffer_t dst = wrapbuffer_fd_t (12, 32, 24, 32, 32, RK_FORMAT_BGRA_8888);
+  rga_buffer_t pat = { 0, };
+  im_rect rect = { 0, };
   GModule *module = g_module_open ("librga.so.2",
       G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL);
-  gpointer symbol = NULL;
+  gpointer installed = NULL;
 
   fail_unless (module != NULL);
-  fail_unless (g_module_symbol (module, "improcessOpt", &symbol));
-  fail_unless (symbol != NULL);
-  rga_process_opt = NULL;
-  fail_unless (gst_mpp_rga_resolve_api (NULL) == rga_module);
-  fail_unless (rga_module != NULL);
-  fail_unless (rga_process_opt == (GstMppRgaProcessOpt) symbol);
-  fail_unless (gst_mpp_rga_real_async_supported (NULL));
-  rga_process_opt = NULL;
-  fail_if (gst_mpp_rga_real_async_supported (NULL));
+  if (!g_module_symbol (module, "improcessOpt", &installed))
+    installed = NULL;
+  for (guint i = 0; i < 3; i++) {
+    gpointer expected = i == 0 ? installed : i == 1 ? fake_process_opt : NULL;
+
+    symbol_forced = i > 0;
+    forced_symbol = expected;
+    /* A stale answer must not survive a library without the symbol. */
+    rga_process_opt = fake_process_opt_async;
+    fail_unless (gst_mpp_rga_resolve_api (NULL) == rga_module);
+    fail_unless (rga_module != NULL);
+    fail_unless (rga_process_opt == (GstMppRgaProcessOpt) expected);
+    fail_unless_equals_int (gst_mpp_rga_real_async_supported (NULL),
+        expected != NULL);
+    if (i == 0)
+      continue;
+    submitted_calls = 0;
+    submitted_interp = -1;
+    fail_unless_equals_int (gst_mpp_rga_submit_full (src, dst, pat, rect, rect,
+            rect, IM_INTERP_CUBIC, IM_HAL_TRANSFORM_ROT_90, NULL),
+        IM_STATUS_SUCCESS);
+    fail_unless_equals_int (submitted_calls, 1);
+    fail_unless_equals_int (submitted_usage, IM_HAL_TRANSFORM_ROT_90 | IM_SYNC);
+    fail_unless_equals_int (submitted_interp, expected ? IM_INTERP_CUBIC : -1);
+  }
+  symbol_forced = FALSE;
   rga_process_opt = fake_process_opt;
   g_module_close (module);
 }
@@ -10095,6 +10138,72 @@ GST_END_TEST;
 #endif
 
 #if GST_CHECK_VERSION(1, 24, 0)
+static void
+check_pooled_nv12 (GstBuffer * buffer)
+{
+  GstVideoMeta *meta = gst_buffer_get_video_meta (buffer);
+
+  fail_unless (meta != NULL);
+  fail_unless_equals_int (meta->format, GST_VIDEO_FORMAT_NV12);
+  fail_unless_equals_int (meta->n_planes, 2);
+  fail_unless_equals_int (meta->stride[0], 1088);
+  fail_unless_equals_int (meta->stride[1], 1088);
+  fail_unless_equals_uint64 (meta->offset[1], 1088 * 1920);
+}
+
+GST_START_TEST (test_drm_caps_keep_the_plane_layout_of_pooled_buffers)
+{
+  /* The element upstream and the base class both configure our pools with the
+   * negotiated caps. A 1080-pixel frame has a 1088-pixel pitch, which only the
+   * buffer can tell. */
+  const gchar *drm = "video/x-raw(memory:DMABuf),format=DMA_DRM,"
+      "drm-format=NV12,width=1080,height=1920,framerate=30/1";
+
+  for (guint fit = 0; fit < 2; fit++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS};
+    TestConvert test = test_convert_new (&fake);
+    TestDmaAllocator *alloc = fit_allocator (&test);
+    g_autoptr (GstCaps) caps = caps_from_string (drm);
+    g_autoptr (GstQuery) query = gst_query_new_allocation (caps, TRUE);
+    GstBuffer *in = NULL, *out;
+    GstBufferPool *pool = NULL;
+    GstStructure *config;
+    guint size, min, max;
+    GstHarness *h;
+
+    gst_object_ref_sink (test.convert);
+    g_object_set (test.convert, "fit", (gboolean) fit, NULL);
+    h = gst_harness_new_with_element (GST_ELEMENT (test.convert), "sink", "src");
+    gst_harness_set_propose_allocator (h, gst_object_ref (alloc), NULL);
+    gst_harness_set_caps_str (h, drm, drm);
+
+    fail_unless (gst_pad_peer_query (h->srcpad, query));
+    fail_unless (gst_query_get_n_allocation_pools (query) > 0);
+    gst_query_parse_nth_allocation_pool (query, 0, &pool, &size, &min, &max);
+    config = gst_buffer_pool_get_config (pool);
+    gst_buffer_pool_config_set_params (config, caps, size, min, max);
+    fail_unless (gst_buffer_pool_set_config (pool, config));
+    fail_unless (gst_buffer_pool_set_active (pool, TRUE));
+    fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &in, NULL),
+        GST_FLOW_OK);
+    check_pooled_nv12 (in);
+
+    fail_unless_equals_int (gst_harness_push (h, in), GST_FLOW_OK);
+    out = gst_harness_pull (h);
+    check_pooled_nv12 (out);
+    fail_unless_equals_int (fake.process_calls, 1);
+    fail_unless_equals_int (fake.last_request.src_wstride, 1088);
+    fail_unless_equals_int (fake.last_request.dst_wstride, 1088);
+    fail_unless_equals_int (fake.last_request.dst_width, 1080);
+    gst_buffer_unref (out);
+    gst_harness_teardown (h);
+    fail_unless (gst_buffer_pool_set_active (pool, FALSE));
+    gst_object_unref (pool);
+    test_convert_clear (&test);
+  }
+}
+GST_END_TEST;
+
 GST_START_TEST (test_drm_output_keeps_the_input_colorimetry)
 {
   /* BT.709 at a size whose default matrix is BT.601. A YUV output says which
@@ -10361,6 +10470,8 @@ rgaconvert_suite (void)
 #if GST_CHECK_VERSION(1, 24, 0)
   tcase_add_test (test_case, test_drm_output_keeps_the_input_format);
   tcase_add_test (test_case, test_drm_output_keeps_the_input_colorimetry);
+  tcase_add_test (test_case,
+      test_drm_caps_keep_the_plane_layout_of_pooled_buffers);
 #endif
   tcase_add_test (test_case, test_layout_beyond_the_integer_range_is_refused);
   tcase_add_test (test_case,

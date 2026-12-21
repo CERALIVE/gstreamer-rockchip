@@ -754,6 +754,12 @@ allocates a buffer RGA can address. This is distinct from, and must not be
 confused with, the MPP encoder's own 1080→1088 alignment, which remains its own
 runtime contract.
 
+With DMA_DRM caps the neighbours configure these pools with the fourcc, and
+GStreamer before 1.28 then attaches a `GstVideoMeta` without planes. The pools
+therefore replace linear DMA_DRM caps with the plain format, so every buffer
+keeps its plane offsets and padded pitch. Without that, `rgaconvert` refused
+its own DMA_DRM output buffers on GStreamer 1.26.
+
 `rgacompositor` always selects that same shared dma-heap allocator for its
 output pool. It cannot write through a system-memory allocation and has no
 debug staging path. The one-input case is different: when only `sink_0` has a
