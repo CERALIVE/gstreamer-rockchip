@@ -56,9 +56,12 @@ five frames in 4.017 s on each build. An earlier single ROCK comparison gave
 70 frames on the released build and none on the candidate; the matched trials
 did not reproduce that difference. On Orange Pi, from 1440x1080, the candidate
 delivered 3 limited-range and 9 full-range frames. The released build
-delivered 70 limited-range frames in 5.017 s and timed out on full range. No
-matched trials ran there, so that difference is unexplained. Both portrait
-inputs timed out on both builds.
+delivered 70 limited-range frames in 5.017 s and timed out on full range.
+Later matched Orange Pi trials (five per build at each join time) did not
+reproduce that difference. Neither build delivered any frames. Early joins
+reached end of stream before media arrived. On delayed joins, the switch
+rejected every buffer as late (286 to 301 per trial), the same timing fault
+seen on ROCK. Both portrait inputs timed out on both builds.
 
 **Startup:** on both boards, every 16:9 control delivered its first receiver
 bytes later than any released sample. The cause was traced on ROCK only:
