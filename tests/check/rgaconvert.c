@@ -10094,6 +10094,50 @@ GST_START_TEST (test_drm_output_keeps_the_input_format)
 GST_END_TEST;
 #endif
 
+#if GST_CHECK_VERSION(1, 24, 0)
+GST_START_TEST (test_drm_output_keeps_the_input_colorimetry)
+{
+  /* BT.709 at a size whose default matrix is BT.601. A YUV output says which
+   * matrix its pixels use; an RGB output does not take a YUV matrix, and a
+   * matrix the peer asks for stays. */
+  const struct
+  {
+    GstVideoFormat format;
+    const gchar *input, *offered, *colorimetry;
+    gboolean fallback;
+  } cases[] = {
+    {GST_VIDEO_FORMAT_NV12, "format=NV12,colorimetry=bt709",
+        "drm-format=NV12", "bt709", FALSE},
+    {GST_VIDEO_FORMAT_NV12, "format=DMA_DRM,drm-format=NV12,colorimetry=bt709",
+        "drm-format=NV16", "bt709", FALSE},
+    {GST_VIDEO_FORMAT_BGRA, "format=BGRA,colorimetry=sRGB",
+        "drm-format=AR24", "sRGB", FALSE},
+    {GST_VIDEO_FORMAT_NV12, "format=NV12,colorimetry=bt709",
+        "drm-format=AR24", NULL, FALSE},
+    {GST_VIDEO_FORMAT_NV12, "format=NV12,colorimetry=bt709",
+        "drm-format=NV12,colorimetry=bt601", "bt601", TRUE},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    FakeRga fake = {.available = TRUE, .process_result = IM_STATUS_SUCCESS};
+    g_autofree gchar *input = g_strdup_printf ("video/x-raw(memory:DMABuf),%s,"
+        "width=640,height=480,framerate=30/1", cases[i].input);
+    g_autofree gchar *offered = g_strdup_printf ("video/x-raw(memory:DMABuf),"
+        "format=DMA_DRM,%s,width=640,height=480,framerate=30/1",
+        cases[i].offered);
+    GstStructure *output = negotiated_output (&fake, cases[i].format, input,
+        offered);
+
+    fail_unless_equals_string (gst_structure_get_string (output, "colorimetry"),
+        cases[i].colorimetry);
+    /* Unchanged colours are not a conversion the hardware cannot express. */
+    fail_unless_equals_int (fake.last_request.csc_fallback, cases[i].fallback);
+    gst_structure_free (output);
+  }
+}
+GST_END_TEST;
+#endif
+
 static Suite *
 rgaconvert_suite (void)
 {
@@ -10235,6 +10279,7 @@ rgaconvert_suite (void)
       test_frame_before_negotiation_is_refused_in_async_mode);
 #if GST_CHECK_VERSION(1, 24, 0)
   tcase_add_test (test_case, test_drm_output_keeps_the_input_format);
+  tcase_add_test (test_case, test_drm_output_keeps_the_input_colorimetry);
 #endif
   tcase_add_test (test_case,
       test_latency_query_scales_depth_and_honours_direction);

@@ -959,7 +959,7 @@ gst_rga_convert_fixate_caps (GstBaseTransform * transform,
           NULL;
 
 #if GST_CHECK_VERSION(1, 24, 0)
-      if (fit && g_strcmp0 (out_format, "DMA_DRM") == 0) {
+      if (g_strcmp0 (out_format, "DMA_DRM") == 0) {
         const gchar *drm = gst_structure_get_string (output, "drm-format");
         guint64 modifier;
 
