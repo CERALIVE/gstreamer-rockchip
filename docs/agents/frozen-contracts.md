@@ -149,11 +149,13 @@ The following are compatibility contracts, not cleanup opportunities:
   | `async-depth` | uint | `0` | `0`–`1`; `0` submits synchronously (the shipped behaviour), `1` enables depth-1 `IM_ASYNC` pipelining and adds one frame of latency |
   | `fit` | boolean | `FALSE` | Set through READY to preserve display aspect inside square-pixel NV12 or BGRA output |
 
-  **Fit [EXISTS, host only].** With `fit=true`, use linear DMA-BUF on both
+  **Fit [EXISTS, hardware PARTIAL].** With `fit=true`, use linear DMA-BUF on both
   sides. The canvas has even dimensions from 68 to 4096. Bars, optional
   reduction, picture and optional canvas rotation use separate health keys.
   Only the last job may run asynchronously. Its fence owns both scratch
   surfaces through quarantine. See [limits and checks](../RGA-MPP-INTERACTION.md#fitting-a-picture).
+  The [2026-12-21 board results](../../tests/board/DRILL-RESULTS.md#2026-12-21-rgaconvert-picture-fit-on-rock-5b-and-orange-pi-5-partial)
+  cover selected cases on ROCK 5B+ and Orange Pi 5+, not the full fit matrix.
 
   `crop-{x,y,w,h}` are four separate properties by design — an operator sets
   only the edges it wants and leaves the rest at the default. Zero width or

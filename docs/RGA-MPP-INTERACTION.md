@@ -64,7 +64,7 @@ its own DSO via `-DGST_MPP_RGA_ENABLE_IM2D`. Both link the same sources.
 
 ## Fitting a picture
 
-`rgaconvert fit=true` [EXISTS, hardware NOT-RUN] keeps the whole cropped
+`rgaconvert fit=true` [EXISTS, hardware PARTIAL] keeps the whole cropped
 picture after rotation. The default `false` still stretches to fill the
 negotiated output. Set the property in NULL or READY. Use one linear DMA-BUF
 per side, NV12 or BGRA output, even canvas dimensions from 68 to 4096 and
@@ -100,8 +100,11 @@ system memory, even in debug mode.
 flush. The pending frame retains scratch through terminal fence completion,
 including quarantine. Host checks inspect tile bytes and requests, not
 hardware output. The d5 NV12 fit cells compare 60-row, 160-column and
-32-column bars against a square-pixel reference. Earlier d5 results do not
-qualify those cells.
+32-column bars against a square-pixel reference. The
+[2026-12-21 board results](../tests/board/DRILL-RESULTS.md#2026-12-21-rgaconvert-picture-fit-on-rock-5b-and-orange-pi-5-partial)
+record sustained SRT passes and RTMP delivery failures on both ROCK 5B+
+and Orange Pi 5+. Neither those runs nor earlier d5 results qualify the
+three d5 fit cells.
 
 ## Compositor pattern contract
 

@@ -17,4 +17,19 @@ for operation in fit fit-sides fit-thin; do
   if verdict=$(d5_quality_verdict "$cell" 0); then exit 1; fi
   [[ "$verdict" == FAIL ]]
 done
-printf 'D24 all 15 cells: PASS and below-threshold negative controls: PASS\n'
+printf 'D24 verdict checks: PASS (15 positive and 15 below-threshold controls)\n'
+
+print_fit_cell() {
+  if [[ $1 == fit* ]]; then
+    printf '%s %s->%s %sx%s\n' "$1" "$2" "$3" "$4" "$5"
+  fi
+}
+
+# Compare the board's actual fit cases, not just their quality verdicts.
+actual=$(d5_matrix print_fit_cell | LC_ALL=C sort)
+diff -u - <(printf '%s\n' "$actual") <<'EXPECTED'
+fit NV12->NV12 640x480
+fit-sides NV12->NV12 1600x720
+fit-thin NV12->NV12 1344x720
+EXPECTED
+printf 'D5 fit enumeration and dimensions: PASS\n'

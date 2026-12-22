@@ -191,13 +191,7 @@ run_cell() {
 			reference_filter="videoflip method=clockwise ! videoconvert"
 			;;
 		fit|fit-sides|fit-thin)
-			# Square pixels on both legs: 60 rows, 160 columns or 32
-			# columns per side. The last cell needs a rotated canvas.
-			case "$operation" in
-				fit) out_w=640 out_h=480 ;;
-				fit-sides) out_w=1600 out_h=720 ;;
-				fit-thin) out_w=1344 out_h=720 ;;
-			esac
+			out_w=$4 out_h=$5
 			output_par=",pixel-aspect-ratio=1/1"
 			reference_filter="videoscale add-borders=true"
 			;;
@@ -283,14 +277,7 @@ run_cell() {
 }
 
 result=0
-for operation in csc scale crop rotate; do
-	for pair in NV12:NV16 NV16:NV12 BGR:NV12; do
-		run_cell "$operation" "${pair%%:*}" "${pair##*:}" || result=1
-	done
-done
-for operation in fit fit-sides fit-thin; do
-	run_cell "$operation" NV12 NV12 || result=1
-done
+d5_matrix run_cell || result=1
 
 printf '\n== conversion matrix ==\n'
 cat "$matrix"
