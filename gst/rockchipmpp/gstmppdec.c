@@ -666,10 +666,53 @@ gst_mpp_dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
   return TRUE;
 }
 
+/* The GStreamer parsers leave the range out of a label unless the stream also
+ * names its matrix, transfer and primaries. MPP reads the range on its own. */
+static void
+gst_mpp_dec_fill_color_range (GstVideoInfo * info, MppFrame mframe)
+{
+  GstVideoColorimetry *color = &GST_VIDEO_INFO_COLORIMETRY (info);
+  MppFrameColorRange range = mpp_frame_get_color_range (mframe);
+
+  if (!GST_VIDEO_INFO_IS_YUV (info) ||
+      color->range != GST_VIDEO_COLOR_RANGE_UNKNOWN)
+    return;
+
+  if (range == MPP_FRAME_RANGE_JPEG) {
+    /* A label without a matrix is discarded downstream and read as limited
+     * range, so name the matrix such a label already stands for. */
+    if (color->matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN) {
+      GstVideoInfo defaults;
+
+      gst_video_info_set_format (&defaults, GST_VIDEO_INFO_FORMAT (info),
+          GST_VIDEO_INFO_WIDTH (info), GST_VIDEO_INFO_HEIGHT (info));
+      color->matrix = GST_VIDEO_INFO_COLORIMETRY (&defaults).matrix;
+    }
+    color->range = GST_VIDEO_COLOR_RANGE_0_255;
+  } else if (range == MPP_FRAME_RANGE_MPEG &&
+      color->matrix != GST_VIDEO_COLOR_MATRIX_UNKNOWN) {
+    color->range = GST_VIDEO_COLOR_RANGE_16_235;
+  }
+}
+
+/* MPP does not report a new range as an info change, and a converted picture
+ * keeps its source's range. So compare the label this frame would get. */
+static gboolean
+gst_mpp_dec_color_range_changed (GstMppDec * self, MppFrame mframe)
+{
+  GstVideoInfo info = self->info;
+
+  GST_VIDEO_INFO_COLORIMETRY (&info) =
+      GST_VIDEO_INFO_COLORIMETRY (&self->input_state->info);
+  gst_mpp_dec_fill_color_range (&info, mframe);
+  return GST_VIDEO_INFO_COLORIMETRY (&info).range !=
+      GST_VIDEO_INFO_COLORIMETRY (&self->info).range;
+}
+
 static gboolean
 gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
     guint width, guint height, gint hstride, gint vstride, guint align,
-    gboolean afbc, gboolean rfbc)
+    gboolean afbc, gboolean rfbc, MppFrame mframe)
 {
   GstMppDec *self = GST_MPP_DEC (decoder);
   GstVideoInfo *info = &self->info;
@@ -680,6 +723,8 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   /* Sinks like kmssink require width and height align to 2 */
   output_state = gst_video_decoder_set_output_state (decoder, format,
       GST_ROUND_UP_2 (width), GST_ROUND_UP_2 (height), self->input_state);
+  if (mframe)
+    gst_mpp_dec_fill_color_range (&output_state->info, mframe);
   output_state->caps = gst_video_info_to_caps (&output_state->info);
 
   if (afbc) {
@@ -785,7 +830,7 @@ gst_mpp_dec_update_simple_video_info (GstVideoDecoder * decoder,
     GstVideoFormat format, guint width, guint height, guint align)
 {
   return gst_mpp_dec_update_video_info (decoder, format, width, height, 0, 0,
-      align, FALSE, FALSE);
+      align, FALSE, FALSE, NULL);
 }
 
 void
@@ -951,7 +996,7 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
   }
 
   if (!gst_mpp_dec_update_video_info (decoder, dst_format,
-          dst_width, dst_height, hstride, vstride, 0, afbc, rfbc))
+          dst_width, dst_height, hstride, vstride, 0, afbc, rfbc, mframe))
     return GST_FLOW_NOT_NEGOTIATED;
 
   return GST_FLOW_OK;
@@ -1395,10 +1440,15 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   if (mpp_frame_get_discard (mframe) || mpp_frame_get_errinfo (mframe))
     goto error;
 
-  if (!self->convert && gst_mpp_frame_info_changed (self->mpp_frame, mframe)) {
-    self->task_ret = gst_mpp_dec_apply_info_change (decoder, mframe);
+  if ((!self->convert && gst_mpp_frame_info_changed (self->mpp_frame, mframe))
+      || gst_mpp_dec_color_range_changed (self, mframe)) {
+    /* The new caps start with this frame, so the held one has to leave under
+     * the old caps. That is safe now that MPP has returned a newer frame. */
+    self->task_ret = gst_mpp_dec_flush_ready_frames (decoder, TRUE);
+    if (self->task_ret == GST_FLOW_OK)
+      self->task_ret = gst_mpp_dec_apply_info_change (decoder, mframe);
     if (self->task_ret != GST_FLOW_OK)
-      goto info_change;
+      goto error;
   }
 
   /* Get gst buffer (might be converted) */

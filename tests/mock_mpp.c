@@ -92,6 +92,7 @@ typedef struct {
   RK_U32 vertical_stride;
   MppBuffer buffer;
   RK_S64 pts;
+  MppFrameColorRange color_range;
   RK_U32 info_change;
   MppPacket packet;
   int data_output;
@@ -167,6 +168,7 @@ static atomic_uint enc_destroy_calls;
 /* Off unless a test arms it, so the encoder harness keeps the MPP behavior it
  * was written against. */
 static atomic_int dec_enabled;
+static atomic_int dec_color_range;
 static atomic_int dec_info_change_sent;
 static atomic_uint dec_queued;
 static atomic_uint dec_outputs;
@@ -400,6 +402,7 @@ static MockFrame *dec_new_frame(RK_S64 pts, RK_U32 info_change,
   f->horizontal_stride = dec_width;
   f->vertical_stride = dec_height;
   f->pts = pts;
+  f->color_range = (MppFrameColorRange)atomic_load(&dec_color_range);
   f->info_change = info_change;
   f->data_output = !info_change;
   if (f->data_output && atomic_load(&dec_output_buffers_enabled))
@@ -880,6 +883,9 @@ RK_S64 mpp_frame_get_pts(const MppFrame frame) {
 }
 void mpp_frame_set_pts(MppFrame frame, RK_S64 pts) {
   ((MockFrame *)frame)->pts = pts;
+}
+MppFrameColorRange mpp_frame_get_color_range(const MppFrame frame) {
+  return ((MockFrame *)frame)->color_range;
 }
 RK_U32 mpp_frame_get_info_change(const MppFrame frame) {
   return ((MockFrame *)frame)->info_change;
@@ -1400,6 +1406,7 @@ void mpp_mock_dec_arm(unsigned width, unsigned height) {
   dec_width = (RK_U32)width;
   dec_height = (RK_U32)height;
   atomic_store(&dec_frame_format, MPP_FMT_YUV420SP);
+  atomic_store(&dec_color_range, MPP_FRAME_RANGE_UNSPECIFIED);
   atomic_store(&dec_info_change_sent, 0);
   atomic_store(&dec_queued, 0);
   atomic_store(&dec_outputs, 0);
@@ -1483,6 +1490,9 @@ void mpp_mock_dec_set_output_buffers(int enabled) {
 }
 void mpp_mock_dec_set_frame_format(MppFrameFormat format) {
   atomic_store(&dec_frame_format, format);
+}
+void mpp_mock_dec_set_color_range(MppFrameColorRange range) {
+  atomic_store(&dec_color_range, range);
 }
 void mpp_mock_dec_set_put_result(unsigned buffer_full_count,
                                  MPP_RET terminal) {

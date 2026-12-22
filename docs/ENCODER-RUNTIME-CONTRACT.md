@@ -351,6 +351,26 @@ without an explicit `colorimetry` field write no color keys; renegotiation from
 specified to unspecified starts from a fresh MPP config so old values cannot
 leak into the new stream.
 
+A label with a known range and an UNKNOWN matrix, primaries or transfer keeps
+what it names. The UNKNOWN parts are written as 2, the H.26x code for
+unspecified, which is also MPP's default. Up to `1.14.4+ceralive.8` one UNKNOWN
+part dropped the whole label. Network streams meet this rule through
+`mppvideodec`: `h264parse` and `h265parse` leave the range out unless the stream
+names all three other parts, so `gst_mpp_dec_fill_color_range()` takes it from
+the decoded MPP frame. A full-range stream without a matrix also gets the matrix
+that GStreamer assumes for that size, because YUV caps with a range and no matrix
+are read as limited range. A limited-range stream without a matrix stays as it
+is. A range already in the caps is never replaced.
+
+The range can change in mid-stream without new input caps or an MPP info change.
+`mppvideodec` therefore compares it on every frame, for direct and converted
+output. The picture it still holds goes out under the old caps before the new
+ones are set, so each picture keeps its own label.
+
+`tests/mpp_decoder_seam.c`, `tests/check/enc-colorimetry.c` and
+`tests/check/rgaconvert-encoder.c` cover these rules against the mock MPP. No
+board has played such a stream yet.
+
 sRGB transfer is also supported: GStreamer `GST_VIDEO_TRANSFER_SRGB` (enum 7)
 maps to `MPP_FRAME_TRC_IEC61966_2_1` (H.26x transfer code 13). The discriminating
 `2:4:7:1` tuple writes `prep:colorspace=6`, `prep:colorprim=1`,
@@ -360,7 +380,7 @@ maps to `MPP_FRAME_TRC_IEC61966_2_1` (H.26x transfer code 13). The discriminatin
 colour-description presence flags set. The range enum itself is not the SPS
 full-range flag. This is metadata transport, not a pixel-conversion claim.
 
-### Unmapped values (unchanged)
+### Unmapped values
 
 Each unsupported axis warns and returns before **any** of the four color-key
 writes. An unsupported explicit tuple on an already configured encoder can
@@ -368,10 +388,10 @@ therefore leave prior color keys in place; "omitting VUI" describes skipped
 configuration, not a guarantee of absent bits. This separate behavior is not
 changed by adding sRGB.
 
-- Matrix: UNKNOWN, RGB/identity, FCC, SMPTE240M.
-- Primaries: UNKNOWN, BT470M, SMPTE240M, FILM, ADOBERGB, SMPTEST428,
+- Matrix: RGB/identity, FCC, SMPTE240M.
+- Primaries: BT470M, SMPTE240M, FILM, ADOBERGB, SMPTEST428,
   SMPTERP431, SMPTEEG432, EBU3213.
-- Transfer: UNKNOWN, GAMMA10/18/20/22/28, SMPTE240M, LOG100/316, ADOBERGB,
+- Transfer: GAMMA10/18/20/22/28, SMPTE240M, LOG100/316, ADOBERGB,
   SMPTE2084/PQ, ARIB_STD_B67/HLG.
 - Range: UNKNOWN; both defined full and limited ranges already map.
 

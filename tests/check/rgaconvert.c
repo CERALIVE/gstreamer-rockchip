@@ -7668,6 +7668,103 @@ GST_START_TEST (test_decide_allocation_prefers_dmabuf_pools_and_params)
 }
 GST_END_TEST;
 
+/* A buffer from the pool the converter settles on when its peer offers a
+ * DMA-BUF pool with this padding, as the MPP encoders do. */
+static GstBuffer *
+buffer_from_padded_offer (GstBaseTransform * base, const gchar * format,
+    gboolean reads_meta, guint right, guint bottom)
+{
+  g_autofree gchar *string = g_strdup_printf ("video/x-raw(memory:DMABuf),%s,"
+      "width=852,height=480", format);
+  g_autoptr (GstCaps) caps = caps_from_string (string);
+  g_autoptr (GstQuery) query = gst_query_new_allocation (caps, TRUE);
+  GstAllocator *heap = g_object_new (test_dma_allocator_get_type (), NULL);
+  GstBufferPool *peer = gst_video_buffer_pool_new (), *pool = NULL;
+  GstStructure *config = gst_buffer_pool_get_config (peer);
+  const guint size = 852 * 480 * 4;
+  GstVideoAlignment padding;
+  GstBuffer *buffer = NULL;
+
+  gst_object_ref_sink (heap);
+  gst_video_alignment_reset (&padding);
+  padding.padding_right = right;
+  padding.padding_bottom = bottom;
+  gst_buffer_pool_config_set_params (config, caps, size, 0, 0);
+  gst_buffer_pool_config_set_allocator (config, heap, NULL);
+  gst_buffer_pool_config_add_option (config,
+      GST_BUFFER_POOL_OPTION_VIDEO_ALIGNMENT);
+  gst_buffer_pool_config_set_video_alignment (config, &padding);
+  fail_unless (gst_buffer_pool_set_config (peer, config));
+  gst_query_add_allocation_pool (query, peer, size, 2, 0);
+  gst_query_add_allocation_param (query, heap, NULL);
+  if (reads_meta)
+    gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
+
+  fail_unless (GST_BASE_TRANSFORM_GET_CLASS (base)->decide_allocation (base,
+          query));
+  gst_query_parse_nth_allocation_pool (query, 0, &pool, NULL, NULL, NULL);
+  fail_unless (pool == peer);
+  fail_unless (gst_buffer_pool_set_active (pool, TRUE));
+  fail_unless_equals_int (gst_buffer_pool_acquire_buffer (pool, &buffer, NULL),
+      GST_FLOW_OK);
+  fail_unless (gst_buffer_pool_set_active (pool, FALSE));
+  gst_object_unref (pool);
+  gst_object_unref (peer);
+  gst_object_unref (heap);
+  return buffer;
+}
+
+GST_START_TEST (test_decide_allocation_applies_the_padding_a_peer_offers)
+{
+  /* 852 pixels are 12 short of a multiple of 16. The peer's padding is used
+   * when it is enough and rounded up when it is not. */
+  const struct
+  {
+    const gchar *format;
+    guint right, bottom;
+    gint stride, lines;
+  } cases[] = {
+    {"format=NV12", 12, 0, 864, 480},
+    {"format=NV12", 12, 16, 864, 496},
+    {"format=NV12", 44, 0, 896, 480},
+    {"format=NV12", 4, 0, 864, 480},
+    {"format=NV12", 0, 0, 864, 480},
+    {"format=BGR", 1, 0, 864 * 3, 0},
+  };
+  FakeRga fake = {.available = TRUE};
+  TestConvert test = test_convert_new (&fake);
+  GstBaseTransform *base = GST_BASE_TRANSFORM (test.convert);
+  GstBuffer *buffer;
+
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++) {
+    GstVideoMeta *meta;
+
+    buffer = buffer_from_padded_offer (base, cases[i].format, TRUE,
+        cases[i].right, cases[i].bottom);
+    meta = gst_buffer_get_video_meta (buffer);
+    fail_unless (meta != NULL, "case %u has no layout", i);
+    fail_unless_equals_int (meta->stride[0], cases[i].stride);
+    if (cases[i].lines)
+      fail_unless_equals_uint64 (meta->offset[1],
+          (guint64) cases[i].stride * cases[i].lines);
+    gst_buffer_unref (buffer);
+  }
+
+  /* A peer that cannot read the layout must not get a padded one. */
+  buffer = buffer_from_padded_offer (base, "format=NV12", FALSE, 12, 0);
+  fail_unless (gst_buffer_get_video_meta (buffer) == NULL);
+  gst_buffer_unref (buffer);
+#if GST_CHECK_VERSION(1, 24, 0)
+  /* Before GStreamer 1.28 the layout of a DMA_DRM pool names no planes. */
+  buffer = buffer_from_padded_offer (base, "format=DMA_DRM,drm-format=NV12",
+      TRUE, 12, 0);
+  fail_unless (gst_buffer_get_video_meta (buffer) == NULL);
+  gst_buffer_unref (buffer);
+#endif
+  test_convert_clear (&test);
+}
+GST_END_TEST;
+
 GST_START_TEST (test_propose_allocation_offers_aligned_pool_and_meta)
 {
   FakeRga fake = {.available = TRUE};
@@ -10553,6 +10650,8 @@ rgaconvert_suite (void)
   tcase_add_test (test_case, test_metas_follow_the_frame_except_layout_and_crop);
   tcase_add_test (test_case,
       test_decide_allocation_prefers_dmabuf_pools_and_params);
+  tcase_add_test (test_case,
+      test_decide_allocation_applies_the_padding_a_peer_offers);
   tcase_add_test (test_case, test_propose_allocation_offers_aligned_pool_and_meta);
   tcase_add_test (test_case,
       test_transform_caps_per_input_identity_and_preference);

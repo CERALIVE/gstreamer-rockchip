@@ -109,9 +109,13 @@ if rga_dep.found()
     is_parallel : false)
 endif
 
+# The test answers the plugin's RGA driver probe, so the plugin has to see its symbols.
 decoder_seam = executable('mpp-decoder-seam', '../../tests/mpp_decoder_seam.c',
-  dependencies : [gst_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep, mpp_dep],
-  link_with : mock_mpp)
+  c_args : gst_rockchip_args,
+  include_directories : configinc,
+  dependencies : [gst_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep, mpp_dep, rga_dep],
+  link_with : mock_mpp,
+  export_dynamic : true)
 
 test('rockchipmpp decoder dmabuf caps and pending-frame bound', decoder_seam,
   depends : [rockchipmpp, mock_mpp],

@@ -5,12 +5,23 @@
  * Rockchip hardware. Accounting tests use bufferless output; delivery tests use
  * unique fd-backed buffers so frame identity is observable downstream.
  */
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif
+
+#include <fcntl.h>
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/check/gstharness.h>
 #include <gst/gst.h>
 #include <gst/video/gstvideodecoder.h>
+#include <gst/video/video.h>
 #include <rockchip/rk_mpi.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#include "../gst/rockchipmpp/gstmpprgabackend.h"
 
 void mpp_mock_dec_arm (unsigned width, unsigned height);
 void mpp_mock_dec_disarm (void);
@@ -29,6 +40,7 @@ unsigned mpp_mock_dec_live_output_buffers (void);
 void mpp_mock_dec_track_glist_frees (int enabled);
 unsigned mpp_mock_dec_glist_free_calls (void);
 void mpp_mock_dec_set_frame_format (MppFrameFormat format);
+void mpp_mock_dec_set_color_range (MppFrameColorRange range);
 void mpp_mock_dec_set_put_result (unsigned buffer_full_count, MPP_RET terminal);
 unsigned mpp_mock_dec_put_calls (void);
 unsigned mpp_mock_dec_reset_calls (void);
@@ -53,6 +65,7 @@ unsigned mpp_mock_jpeg_input_enqueues (void);
 void mpp_mock_jpeg_set_input_poll_result (MPP_RET result);
 void mpp_mock_jpeg_set_input_dequeue_timeouts (unsigned count);
 unsigned mpp_mock_jpeg_input_dequeue_calls (void);
+void mpp_mock_rga_set_enabled (int enabled);
 
 #define DEC_WIDTH 320
 #define DEC_HEIGHT 240
@@ -111,6 +124,47 @@ unsigned mpp_mock_jpeg_input_dequeue_calls (void);
 #define ACCOUNTING_TIMEOUT_US (2 * G_USEC_PER_SEC)
 
 static guint accounting_failures;
+
+#ifdef HAVE_RGA
+/* mppvideodec converts only after the RGA driver has answered its version
+ * probe, and a test host has no driver. These stand in for libc's versions and
+ * answer that probe. The mock MPP library supplies the blit. */
+__attribute__((visibility ("default")))
+int
+open (const char *path, int flags, ...)
+{
+  mode_t mode = 0;
+
+  if (flags & O_CREAT) {
+    va_list args;
+
+    va_start (args, flags);
+    mode = va_arg (args, mode_t);
+    va_end (args);
+  }
+  if (!strcmp (path, "/dev/rga"))
+    path = "/dev/null";
+  return syscall (SYS_openat, AT_FDCWD, path, flags, mode);
+}
+
+__attribute__((visibility ("default")))
+int
+ioctl (int fd, unsigned long request, ...)
+{
+  va_list args;
+  void *arg;
+
+  va_start (args, request);
+  arg = va_arg (args, void *);
+  va_end (args);
+  if (request == _IOR ('r', 1, GstMppRgaDriverVersion)) {
+    *(GstMppRgaDriverVersion *) arg = (GstMppRgaDriverVersion) {
+    1, 3, 11, "1.3.11"};
+    return 0;
+  }
+  return syscall (SYS_ioctl, fd, request, arg);
+}
+#endif
 
 /* Real parser fixtures copied from GStreamer's h264parse/h265parse tests. */
 static const guint8 h264_parameter_sets_bytestream[] = {
@@ -1435,6 +1489,280 @@ test_reordered_mixed_pts_output_identity (void)
     g_print ("reordered mixed-PTS output identity: OK\n");
 }
 
+static GstHarness *
+start_labelled_decoder (const gchar * label, MppFrameColorRange range,
+    const gchar * format, gboolean scale)
+{
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  GstCaps *caps = gst_caps_from_string (SINK_CAPS_STR);
+
+  g_assert_nonnull (h);
+  gst_util_set_object_arg (G_OBJECT (h->element), "format", format);
+  if (scale)
+    g_object_set (h->element, "width", DEC_WIDTH / 2, "height", DEC_HEIGHT / 2,
+        NULL);
+  if (label)
+    gst_caps_set_simple (caps, "colorimetry", G_TYPE_STRING, label, NULL);
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  mpp_mock_dec_set_color_range (range);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  gst_harness_set_src_caps (h, caps);
+  return h;
+}
+
+/* The label on the output caps, and the range an element downstream reads. */
+static gchar *
+decoded_label (GstHarness * h, guint frame, GstVideoColorRange * range)
+{
+  GstVideoInfo info;
+  GstCaps *caps;
+  gchar *label;
+
+  mpp_mock_dec_plan_output (frame, (RK_S64) input_pts (frame), frame + 1);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (frame)), ==,
+      GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (frame + 1));
+  caps = gst_pad_get_current_caps (GST_VIDEO_DECODER_SRC_PAD (h->element));
+  g_assert_nonnull (caps);
+  g_assert_true (gst_video_info_from_caps (&info, caps));
+  *range = GST_VIDEO_INFO_COLORIMETRY (&info).range;
+  label = g_strdup (gst_structure_get_string (gst_caps_get_structure (caps, 0),
+          "colorimetry"));
+  gst_caps_unref (caps);
+  return label;
+}
+
+static void
+test_missing_range_comes_from_the_decoded_frame (void)
+{
+  /* range:matrix:transfer:primaries, 0 is unknown. A label without a matrix
+   * is read as the default one, which is limited range and, at this height,
+   * matrix 4. */
+  static const struct
+  {
+    const gchar *label;
+    MppFrameColorRange frame;
+    const gchar *expected;
+    GstVideoColorRange read;
+  } cases[] = {
+    {"0:3:5:0", MPP_FRAME_RANGE_JPEG, "1:3:5:0", GST_VIDEO_COLOR_RANGE_0_255},
+    {"0:3:5:0", MPP_FRAME_RANGE_MPEG, "2:3:5:0", GST_VIDEO_COLOR_RANGE_16_235},
+    {"0:3:5:0", MPP_FRAME_RANGE_UNSPECIFIED, "0:3:5:0",
+        GST_VIDEO_COLOR_RANGE_UNKNOWN},
+    {"0:0:5:1", MPP_FRAME_RANGE_JPEG, "1:4:5:1", GST_VIDEO_COLOR_RANGE_0_255},
+    {NULL, MPP_FRAME_RANGE_JPEG, "1:4:0:0", GST_VIDEO_COLOR_RANGE_0_255},
+    /* Nothing to gain from a guessed matrix: these already read as limited. */
+    {"0:0:5:1", MPP_FRAME_RANGE_MPEG, "0:0:5:1", GST_VIDEO_COLOR_RANGE_16_235},
+    {NULL, MPP_FRAME_RANGE_MPEG, NULL, GST_VIDEO_COLOR_RANGE_16_235},
+    /* A label that names its range is kept. */
+    {"bt709", MPP_FRAME_RANGE_JPEG, "bt709", GST_VIDEO_COLOR_RANGE_16_235},
+    {"1:3:5:1", MPP_FRAME_RANGE_MPEG, "1:3:5:1", GST_VIDEO_COLOR_RANGE_0_255},
+  };
+  GstVideoColorRange range;
+  GstHarness *h;
+  gchar *label;
+  guint i;
+
+  g_print ("== missing colour range ==\n");
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    h = start_labelled_decoder (cases[i].label, cases[i].frame, "NV12", FALSE);
+    label = decoded_label (h, 0, &range);
+    g_print ("label %s, frame range %d -> label %s, read as %d\n",
+        GST_STR_NULL (cases[i].label), cases[i].frame, GST_STR_NULL (label),
+        range);
+    g_assert_cmpstr (label, ==, cases[i].expected);
+    g_assert_cmpint (range, ==, cases[i].read);
+    g_free (label);
+    stop_decoder (h);
+  }
+
+  /* A publisher can come back with the other range and the same size and
+   * label, so the input caps do not change. */
+  h = start_labelled_decoder ("0:3:5:0", MPP_FRAME_RANGE_MPEG, "NV12", FALSE);
+  label = decoded_label (h, 0, &range);
+  g_assert_cmpstr (label, ==, "2:3:5:0");
+  g_free (label);
+  mpp_mock_dec_set_color_range (MPP_FRAME_RANGE_JPEG);
+  label = decoded_label (h, 1, &range);
+  g_assert_cmpstr (label, ==, "1:3:5:0");
+  g_free (label);
+  stop_decoder (h);
+
+  /* The frame's range describes its YUV samples, not an RGB conversion. */
+  h = start_labelled_decoder ("0:3:5:0", MPP_FRAME_RANGE_MPEG, "BGRA8888",
+      FALSE);
+  label = decoded_label (h, 0, &range);
+  g_assert_cmpstr (label, ==, "0:1:5:0");
+  g_free (label);
+  stop_decoder (h);
+  g_print ("missing colour range: OK\n");
+}
+
+#define SWITCH_FRAMES 5
+
+typedef struct
+{
+  GstClockTime pts;
+  gchar *label;
+} DeliveredPicture;
+
+/* Current caps at this point are the ones downstream applies to the buffer. */
+static GstPadProbeReturn
+record_picture_label (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  DeliveredPicture *picture = g_new0 (DeliveredPicture, 1);
+  GstCaps *caps = gst_pad_get_current_caps (pad);
+
+  g_assert_nonnull (caps);
+  picture->pts = GST_BUFFER_PTS (GST_PAD_PROBE_INFO_BUFFER (info));
+  picture->label = g_strdup (gst_structure_get_string (gst_caps_get_structure
+          (caps, 0), "colorimetry"));
+  gst_caps_unref (caps);
+  g_async_queue_push (user_data, picture);
+  return GST_PAD_PROBE_OK;
+}
+
+static void
+check_every_picture_keeps_its_label (gboolean convert)
+{
+  /* No case changes the input caps, so only the pictures show the switch. */
+  static const struct
+  {
+    const gchar *label;
+    MppFrameColorRange frames[SWITCH_FRAMES];
+    const gchar *expected[SWITCH_FRAMES];
+  } cases[] = {
+    {"0:3:5:0",
+          {MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_JPEG, MPP_FRAME_RANGE_JPEG,
+            MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_MPEG},
+        {"2:3:5:0", "1:3:5:0", "1:3:5:0", "2:3:5:0", "2:3:5:0"}},
+    {"0:3:5:0",
+          {MPP_FRAME_RANGE_JPEG, MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_MPEG,
+            MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_JPEG},
+        {"1:3:5:0", "2:3:5:0", "2:3:5:0", "2:3:5:0", "1:3:5:0"}},
+    /* Without a matrix, limited range is what no label already means. */
+    {NULL,
+          {MPP_FRAME_RANGE_JPEG, MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_JPEG,
+            MPP_FRAME_RANGE_JPEG, MPP_FRAME_RANGE_MPEG},
+        {"1:4:0:0", NULL, "1:4:0:0", "1:4:0:0", NULL}},
+    /* A label that names its range is kept. */
+    {"bt709",
+          {MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_JPEG, MPP_FRAME_RANGE_JPEG,
+            MPP_FRAME_RANGE_MPEG, MPP_FRAME_RANGE_JPEG},
+        {"bt709", "bt709", "bt709", "bt709", "bt709"}},
+  };
+  guint wrong = 0;
+  guint i, j;
+
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    GAsyncQueue *delivered = g_async_queue_new ();
+    GstHarness *h = start_labelled_decoder (cases[i].label, cases[i].frames[0],
+        "NV12", convert);
+
+    gst_pad_add_probe (GST_VIDEO_DECODER_SRC_PAD (h->element),
+        GST_PAD_PROBE_TYPE_BUFFER, record_picture_label, delivered, NULL);
+
+    for (j = 0; j < SWITCH_FRAMES; j++) {
+      mpp_mock_dec_set_color_range (cases[i].frames[j]);
+      mpp_mock_dec_plan_output (j, j ? (RK_S64) input_pts (j) : -1, j + 1);
+      g_assert_cmpint (gst_harness_push (h, make_input_buffer (j)), ==,
+          GST_FLOW_OK);
+      g_assert_true (wait_for_accounted_outputs (j + 1));
+      /* MPP may still read the newest picture, so it is held back unless it
+       * was copied. A switch must not let it out early. */
+      g_assert_cmpint (g_async_queue_length (delivered), ==,
+          convert ? j + 1 : j);
+    }
+    g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+    g_assert_cmpint (g_async_queue_length (delivered), ==, SWITCH_FRAMES);
+
+    for (j = 0; j < SWITCH_FRAMES; j++) {
+      DeliveredPicture *picture = g_async_queue_pop (delivered);
+
+      g_assert_cmpuint (picture->pts, ==, input_pts (j));
+      if (g_strcmp0 (picture->label, cases[i].expected[j])) {
+        g_printerr ("ERROR: %s picture %u of input label %s is labelled %s; "
+            "expected %s\n", convert ? "converted" : "direct", j,
+            GST_STR_NULL (cases[i].label), GST_STR_NULL (picture->label),
+            GST_STR_NULL (cases[i].expected[j]));
+        wrong++;
+      }
+      g_free (picture->label);
+      g_free (picture);
+    }
+    stop_decoder (h);
+    g_async_queue_unref (delivered);
+  }
+  g_assert_cmpuint (wrong, ==, 0);
+}
+
+static void
+test_range_switch_keeps_the_held_picture_label (void)
+{
+  g_print ("== range switch, direct output ==\n");
+  check_every_picture_keeps_its_label (FALSE);
+  g_print ("range switch, direct output: OK\n");
+}
+
+static GstFlowReturn
+refuse_picture (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+{
+  (void) pad;
+  (void) parent;
+  gst_buffer_unref (buffer);
+  return GST_FLOW_ERROR;
+}
+
+static void
+count_freed_frame (gpointer user_data)
+{
+  g_atomic_int_inc ((gint *) user_data);
+}
+
+static void
+test_refused_picture_at_range_switch_is_released (void)
+{
+  GstHarness *h = start_labelled_decoder ("0:3:5:0", MPP_FRAME_RANGE_MPEG,
+      "NV12", FALSE);
+  gint freed = 0;
+  guint i;
+
+  g_print ("== refused picture at a range switch ==\n");
+  gst_pad_set_chain_function (h->sinkpad, refuse_picture);
+  for (i = 0; i < 2; i++) {
+    GList *frames;
+
+    mpp_mock_dec_set_output_paused (TRUE);
+    mpp_mock_dec_set_color_range (i ? MPP_FRAME_RANGE_JPEG :
+        MPP_FRAME_RANGE_MPEG);
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==,
+        GST_FLOW_OK);
+    frames = gst_video_decoder_get_frames (GST_VIDEO_DECODER (h->element));
+    g_assert_cmpuint (g_list_length (frames), ==, i + 1);
+    gst_video_codec_frame_set_user_data (g_list_last (frames)->data, &freed,
+        count_freed_frame);
+    g_list_free_full (frames, (GDestroyNotify) gst_video_codec_frame_unref);
+    mpp_mock_dec_set_output_paused (FALSE);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+  }
+  stop_decoder (h);
+  g_assert_cmpint (g_atomic_int_get (&freed), ==, 2);
+  g_print ("refused picture at a range switch: OK\n");
+}
+
+#ifdef HAVE_RGA
+static void
+test_range_switch_reaches_converted_output (void)
+{
+  g_print ("== range switch, converted output ==\n");
+  mpp_mock_rga_set_enabled (TRUE);
+  check_every_picture_keeps_its_label (TRUE);
+  mpp_mock_rga_set_enabled (FALSE);
+  g_print ("range switch, converted output: OK\n");
+}
+#endif
+
 static void
 run_accounting_tests (void)
 {
@@ -1449,6 +1777,8 @@ run_accounting_tests (void)
 int
 main (int argc, char **argv)
 {
+  /* The blit the mock library provides is the legacy one. */
+  g_setenv ("GST_MPP_RGA_LEGACY_BLIT", "1", TRUE);
   gst_init (&argc, &argv);
 
   if (g_getenv ("MPP_DECODER_SEAM_ACCOUNTING_ONLY")) {
@@ -1475,6 +1805,14 @@ main (int argc, char **argv)
   g_print ("DMA_DRM peer caps negotiation: SKIP (requires GStreamer >= 1.24)\n");
 #endif
   test_decoder_allocator_requests_dma32 ();
+  test_missing_range_comes_from_the_decoded_frame ();
+  test_range_switch_keeps_the_held_picture_label ();
+  test_refused_picture_at_range_switch_is_released ();
+#ifdef HAVE_RGA
+  test_range_switch_reaches_converted_output ();
+#else
+  g_print ("range switch, converted output: SKIP (built without RGA)\n");
+#endif
   run_accounting_tests ();
 
 done:
