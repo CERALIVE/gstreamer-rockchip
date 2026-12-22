@@ -1436,6 +1436,53 @@ test_ordered_stream_output_identity (void)
 }
 
 static void
+test_missing_mpp_pts_keeps_picture_order (gboolean burst)
+{
+  GstHarness *h = start_decoder_with_caps (FALSE, H265_BYTE_STREAM_CAPS);
+  const gchar *scenario = burst ? "startup burst" : "untimestamped stream";
+  guint count = burst ? 3 : 4;
+  guint i;
+
+  g_print ("== %s ==\n", scenario);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_set_output_paused (burst);
+  for (i = 0; i < count; i++) {
+    /* Until the first picture, even timestamped inputs go to MPP with -1. */
+    mpp_mock_dec_plan_output (i, -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, burst ? make_input_buffer (i) :
+            make_untimestamped_input_buffer (64)), ==, GST_FLOW_OK);
+    if (!burst)
+      g_assert_true (wait_for_accounted_outputs (i + 1));
+  }
+  if (burst) {
+    g_assert_cmpuint (mpp_mock_dec_queued (), ==, count);
+    mpp_mock_dec_set_output_paused (FALSE);
+    g_assert_true (wait_for_accounted_outputs (count));
+  }
+
+  for (i = 0; i < count; i++) {
+    GstBuffer *output;
+
+    if (i == count - 1) {
+      g_assert_null (gst_harness_try_pull (h));
+      g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+    }
+    output = gst_harness_try_pull (h);
+    g_assert_nonnull (output);
+    if (output_identity (output) != i + 1 ||
+        (burst && GST_BUFFER_PTS (output) != input_pts (i))) {
+      g_printerr ("ERROR: %s expected picture %u, got %u (pts=%"
+          G_GUINT64_FORMAT ")\n", scenario, i + 1, output_identity (output),
+          GST_BUFFER_PTS (output));
+      accounting_failures++;
+    }
+    gst_buffer_unref (output);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
 test_reordered_mixed_pts_output_identity (void)
 {
   GstHarness *h = start_decoder (FALSE);
@@ -1926,6 +1973,8 @@ run_accounting_tests (void)
   test_tiny_invalid_pts_vcl_is_never_header ();
   test_untimestamped_vcl_survives_later_match ();
   test_ordered_stream_output_identity ();
+  test_missing_mpp_pts_keeps_picture_order (TRUE);
+  test_missing_mpp_pts_keeps_picture_order (FALSE);
   test_reordered_mixed_pts_output_identity ();
 }
 

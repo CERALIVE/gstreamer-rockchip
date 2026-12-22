@@ -1021,27 +1021,40 @@ gst_mpp_dec_get_frame (GstVideoDecoder * decoder, GstClockTime pts)
     return NULL;
   }
 
-  /* If the pending list has run away, release the oldest frames beyond the
-   * bound (they are orphans that never got a matching MPP output) so the
-   * per-output list walk cannot go O(N^2). Rate-limited by nature: once
-   * trimmed to the bound this branch stops firing. Then re-fetch the trimmed
-   * list before matching. */
+  /* A held picture is still pending until finish_frame(), but already has
+   * its output. Remove only the snapshot reference, before either trimming
+   * or matching can consume it again. It still counts towards the cap. */
   {
     guint n_pending = g_list_length (frames);
+
+    if (self->ready_frames) {
+      GList *next;
+
+      for (l = frames; l; l = next) {
+        GstVideoCodecFrame *f = l->data;
+
+        next = l->next;
+        if (f->output_buffer) {
+          frames = g_list_delete_link (frames, l);
+          gst_video_codec_frame_unref (f);
+        }
+      }
+    }
+
     if (n_pending > GST_MPP_DEC_MAX_PENDING_FRAMES) {
       guint drop = n_pending - GST_MPP_DEC_MAX_PENDING_FRAMES;
       GST_WARNING_OBJECT (self, "pending frame list = %u; releasing %u oldest "
           "(pending cap)", n_pending, drop);
-      for (l = frames; l != NULL && drop > 0; l = l->next, drop--) {
-        GstVideoCodecFrame *f = l->data;
-        gst_video_codec_frame_ref (f);
+      while (frames && drop > 0) {
+        GstVideoCodecFrame *f = frames->data;
+
+        frames = g_list_delete_link (frames, frames);
         gst_video_decoder_release_frame (decoder, f);
+        drop--;
       }
-      g_list_free_full (frames, (GDestroyNotify) gst_video_codec_frame_unref);
-      frames = gst_video_decoder_get_frames (decoder);
-      if (!frames)
-        return NULL;
     }
+    if (!frames)
+      return NULL;
   }
 
   /* Choose PTS source when getting the first frame */

@@ -388,6 +388,12 @@ rules. Marking it `LOCKABLE` lets `videorate` overwrite the timestamp and GAP
 flag of an already queued picture when repeating it. `tests/mpp_decoder_seam.c`
 checks that the two timestamps stay distinct while the pixels remain shared.
 
+The held picture still counts toward the pending frame limit, but it cannot
+take another decoded picture. Packets sent before the first output can all
+return without timestamps. `tests/mpp_decoder_seam.c` checks that a startup
+burst keeps its input times and that both the burst and a stream without
+timestamps deliver each picture once, in order, including the last at drain.
+
 sRGB transfer is also supported: GStreamer `GST_VIDEO_TRANSFER_SRGB` (enum 7)
 maps to `MPP_FRAME_TRC_IEC61966_2_1` (H.26x transfer code 13). The discriminating
 `2:4:7:1` tuple writes `prep:colorspace=6`, `prep:colorprim=1`,
