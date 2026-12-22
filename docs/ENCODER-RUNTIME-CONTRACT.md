@@ -361,8 +361,14 @@ the decoded MPP frame. A full-range stream without a matrix also gets the matrix
 that GStreamer assumes for that size, because YUV caps with a range and no matrix
 are read as limited range. A limited-range stream without a matrix stays as it
 is. A range already in the caps is never replaced.
+
+The range can change in mid-stream without new input caps or an MPP info change.
+`mppvideodec` therefore compares it on every frame, for direct and converted
+output. The picture it still holds goes out under the old caps before the new
+ones are set, so each picture keeps its own label.
+
 `tests/mpp_decoder_seam.c`, `tests/check/enc-colorimetry.c` and
-`tests/check/rgaconvert-encoder.c` cover the three steps against the mock MPP. No
+`tests/check/rgaconvert-encoder.c` cover these rules against the mock MPP. No
 board has played such a stream yet.
 
 sRGB transfer is also supported: GStreamer `GST_VIDEO_TRANSFER_SRGB` (enum 7)
