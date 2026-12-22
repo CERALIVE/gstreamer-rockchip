@@ -912,6 +912,8 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
   gint dst_width, dst_height;
   gboolean afbc, rfbc;
 
+  self->info_change_pending = FALSE;
+
   if (hstride % 2 || vstride % 2)
     return GST_FLOW_NOT_NEGOTIATED;
 
@@ -1418,7 +1420,12 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
 
   if (mpp_frame_get_info_change (mframe)) {
     self->mpi->control (self->mpp_ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL);
-    self->task_ret = gst_mpp_dec_apply_info_change (decoder, mframe);
+    /* A held picture has the old size, and MPP may still read it for the next
+     * one (VP9 predicts across sizes). So the new caps wait for that one. */
+    if (self->ready_frames)
+      self->info_change_pending = TRUE;
+    else
+      self->task_ret = gst_mpp_dec_apply_info_change (decoder, mframe);
     goto info_change;
   }
 
@@ -1440,7 +1447,8 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   if (mpp_frame_get_discard (mframe) || mpp_frame_get_errinfo (mframe))
     goto error;
 
-  if ((!self->convert && gst_mpp_frame_info_changed (self->mpp_frame, mframe))
+  if (self->info_change_pending || (!self->convert &&
+          gst_mpp_frame_info_changed (self->mpp_frame, mframe))
       || gst_mpp_dec_color_range_changed (self, mframe)) {
     /* The new caps start with this frame, so the held one has to leave under
      * the old caps. That is safe now that MPP has returned a newer frame. */

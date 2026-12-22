@@ -35,6 +35,7 @@ void mpp_mock_dec_set_output_buffers (int enabled);
 void mpp_mock_dec_set_output_paused (int paused);
 void mpp_mock_dec_plan_output (unsigned ordinal, RK_S64 pts,
     unsigned identity);
+void mpp_mock_dec_plan_size (unsigned ordinal, unsigned width, unsigned height);
 unsigned mpp_mock_dec_accounted_outputs (void);
 unsigned mpp_mock_dec_live_output_buffers (void);
 void mpp_mock_dec_track_glist_frees (int enabled);
@@ -1604,19 +1605,34 @@ typedef struct
 {
   GstClockTime pts;
   gchar *label;
+  gint caps_width, caps_height;
+  guint width, height;
+  guint decoded;                /* pictures MPP had returned by then */
 } DeliveredPicture;
 
 /* Current caps at this point are the ones downstream applies to the buffer. */
 static GstPadProbeReturn
-record_picture_label (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+record_picture (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
 {
   DeliveredPicture *picture = g_new0 (DeliveredPicture, 1);
+  GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER (info);
+  GstVideoMeta *meta = gst_buffer_get_video_meta (buffer);
   GstCaps *caps = gst_pad_get_current_caps (pad);
+  GstStructure *structure;
 
+  g_assert_nonnull (meta);
   g_assert_nonnull (caps);
-  picture->pts = GST_BUFFER_PTS (GST_PAD_PROBE_INFO_BUFFER (info));
-  picture->label = g_strdup (gst_structure_get_string (gst_caps_get_structure
-          (caps, 0), "colorimetry"));
+  structure = gst_caps_get_structure (caps, 0);
+  picture->pts = GST_BUFFER_PTS (buffer);
+  picture->label =
+      g_strdup (gst_structure_get_string (structure, "colorimetry"));
+  g_assert_true (gst_structure_get_int (structure, "width",
+          &picture->caps_width));
+  g_assert_true (gst_structure_get_int (structure, "height",
+          &picture->caps_height));
+  picture->width = meta->width;
+  picture->height = meta->height;
+  picture->decoded = mpp_mock_dec_outputs ();
   gst_caps_unref (caps);
   g_async_queue_push (user_data, picture);
   return GST_PAD_PROBE_OK;
@@ -1660,7 +1676,7 @@ check_every_picture_keeps_its_label (gboolean convert)
         "NV12", convert);
 
     gst_pad_add_probe (GST_VIDEO_DECODER_SRC_PAD (h->element),
-        GST_PAD_PROBE_TYPE_BUFFER, record_picture_label, delivered, NULL);
+        GST_PAD_PROBE_TYPE_BUFFER, record_picture, delivered, NULL);
 
     for (j = 0; j < SWITCH_FRAMES; j++) {
       mpp_mock_dec_set_color_range (cases[i].frames[j]);
@@ -1702,6 +1718,91 @@ test_range_switch_keeps_the_held_picture_label (void)
   g_print ("== range switch, direct output ==\n");
   check_every_picture_keeps_its_label (FALSE);
   g_print ("range switch, direct output: OK\n");
+}
+
+#define NO_BROKEN_PICTURE SWITCH_FRAMES
+
+/* The camera sends one picture in its old size and then changes. The input caps
+ * do not follow, because a parser keeps the size its own input caps name. */
+static void
+check_every_picture_keeps_its_size (gboolean fixed_output, guint broken)
+{
+  static const guint divisor[SWITCH_FRAMES] = { 1, 2, 2, 1, 1 };
+  GAsyncQueue *delivered = g_async_queue_new ();
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  guint wrong = 0;
+  guint i;
+
+  g_assert_nonnull (h);
+  if (fixed_output)
+    g_object_set (h->element, "width", DEC_WIDTH, "height", DEC_HEIGHT, NULL);
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  gst_harness_set_src_caps_str (h, SINK_CAPS_STR);
+  gst_pad_add_probe (GST_VIDEO_DECODER_SRC_PAD (h->element),
+      GST_PAD_PROBE_TYPE_BUFFER, record_picture, delivered, NULL);
+
+  for (i = 0; i < SWITCH_FRAMES; i++) {
+    /* A picture without a buffer takes the path of one MPP marks as broken. */
+    mpp_mock_dec_set_output_buffers (i != broken);
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    if (i && divisor[i] != divisor[i - 1])
+      mpp_mock_dec_plan_size (i, DEC_WIDTH / divisor[i],
+          DEC_HEIGHT / divisor[i]);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==,
+        GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+
+  for (i = 0; i < SWITCH_FRAMES; i++) {
+    guint shown = fixed_output ? 1 : divisor[i];
+    /* MPP may read the newest picture for the next one, also across a size
+     * change (VP9), so only a scaled copy can leave before that one is out. */
+    guint decoded = MIN (fixed_output && i ? i + 1 : i + 2, SWITCH_FRAMES);
+    DeliveredPicture *picture;
+
+    if (i == broken)
+      continue;
+    picture = g_async_queue_try_pop (delivered);
+    g_assert_nonnull (picture);
+    if (picture->pts != input_pts (i) ||
+        picture->width != DEC_WIDTH / shown ||
+        picture->height != DEC_HEIGHT / shown ||
+        picture->caps_width != (gint) picture->width ||
+        picture->caps_height != (gint) picture->height ||
+        picture->decoded < decoded) {
+      g_printerr ("ERROR: %s picture %u: pts=%" G_GUINT64_FORMAT
+          " %ux%u under %dx%d caps after %u decoded; expected pts=%"
+          G_GUINT64_FORMAT " %ux%u after %u\n",
+          fixed_output ? "fixed-size" : "direct", i, picture->pts,
+          picture->width, picture->height, picture->caps_width,
+          picture->caps_height, picture->decoded, input_pts (i),
+          DEC_WIDTH / shown, DEC_HEIGHT / shown, decoded);
+      wrong++;
+    }
+    g_free (picture->label);
+    g_free (picture);
+  }
+  g_assert_cmpint (g_async_queue_length (delivered), ==, 0);
+  stop_decoder (h);
+  g_async_queue_unref (delivered);
+  g_assert_cmpuint (wrong, ==, 0);
+}
+
+static void
+test_size_switch_keeps_the_held_picture_size (void)
+{
+  g_print ("== size switch, direct output ==\n");
+  check_every_picture_keeps_its_size (FALSE, NO_BROKEN_PICTURE);
+  g_print ("size switch, direct output: OK\n");
+}
+
+static void
+test_size_switch_survives_a_broken_first_picture (void)
+{
+  g_print ("== size switch, broken first picture ==\n");
+  check_every_picture_keeps_its_size (FALSE, 1);
+  g_print ("size switch, broken first picture: OK\n");
 }
 
 static GstFlowReturn
@@ -1761,6 +1862,16 @@ test_range_switch_reaches_converted_output (void)
   mpp_mock_rga_set_enabled (FALSE);
   g_print ("range switch, converted output: OK\n");
 }
+
+static void
+test_size_switch_to_scaled_output_keeps_the_order (void)
+{
+  g_print ("== size switch, fixed output size ==\n");
+  mpp_mock_rga_set_enabled (TRUE);
+  check_every_picture_keeps_its_size (TRUE, NO_BROKEN_PICTURE);
+  mpp_mock_rga_set_enabled (FALSE);
+  g_print ("size switch, fixed output size: OK\n");
+}
 #endif
 
 static void
@@ -1808,10 +1919,14 @@ main (int argc, char **argv)
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();
+  test_size_switch_keeps_the_held_picture_size ();
+  test_size_switch_survives_a_broken_first_picture ();
 #ifdef HAVE_RGA
   test_range_switch_reaches_converted_output ();
+  test_size_switch_to_scaled_output_keeps_the_order ();
 #else
   g_print ("range switch, converted output: SKIP (built without RGA)\n");
+  g_print ("size switch, fixed output size: SKIP (built without RGA)\n");
 #endif
   run_accounting_tests ();
 
