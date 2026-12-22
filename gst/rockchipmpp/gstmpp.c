@@ -531,6 +531,9 @@ gst_mpp_frame_info_changed (MppFrame * frame, MppFrame * other)
   if (mpp_frame_get_ver_stride (frame) != mpp_frame_get_ver_stride (other))
     return TRUE;
 
+  if (mpp_frame_get_color_range (frame) != mpp_frame_get_color_range (other))
+    return TRUE;
+
   return FALSE;
 }
 

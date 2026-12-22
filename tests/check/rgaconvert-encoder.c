@@ -15,6 +15,7 @@
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
 #include <rga/im2d.h>
+#include <rockchip/mpp_frame.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -191,14 +192,17 @@ fail_unless_counters_zero (GstElement * element, const gchar * where)
   }
 }
 
-/* One frame through camera -> rgaconvert -> caps -> encoder. */
+/* One frame through camera -> rgaconvert -> caps -> encoder. `label` is the
+ * camera's colorimetry, if it has one, and names a full range. */
 static void
-encode_one (const gchar * codec, Size size, gboolean fit, gboolean dmabuf)
+encode_one (const gchar * codec, Size size, gboolean fit, gboolean dmabuf,
+    const gchar * label)
 {
   const Size camera = { 1920, 1080 };
   g_autofree gchar *where = g_strdup_printf ("%ux%u %s fit=%d dmabuf=%d",
       size.width, size.height, codec, fit, dmabuf);
   g_autoptr (GstCaps) caps = nv12_caps (size, dmabuf);
+  GstCaps *camera_caps = nv12_caps (camera, TRUE);
   GstElement *bin = gst_bin_new (NULL);
   GstElement *filter = gst_element_factory_make ("capsfilter", NULL);
   GstElement *encoder = gst_element_factory_make (codec, NULL);
@@ -226,7 +230,10 @@ encode_one (const gchar * codec, Size size, gboolean fit, gboolean dmabuf)
   gst_object_unref (pad);
 
   h = gst_harness_new_with_element (bin, "sink", "src");
-  gst_harness_set_src_caps (h, nv12_caps (camera, TRUE));
+  if (label)
+    gst_caps_set_simple (camera_caps, "colorimetry", G_TYPE_STRING, label,
+        NULL);
+  gst_harness_set_src_caps (h, camera_caps);
   flow = gst_harness_push (h, new_frame (converter.allocator, camera));
   fail_unless (flow == GST_FLOW_OK, "%s: refused with %s", where,
       gst_flow_get_name (flow));
@@ -243,6 +250,8 @@ encode_one (const gchar * codec, Size size, gboolean fit, gboolean dmabuf)
       converter.last.dst_wstride);
   fail_unless_equals_int (mpp_mock_last_cfg_s32 ("prep:ver_stride"),
       converter.last.dst_hstride);
+  fail_unless_equals_int (mpp_mock_last_cfg_s32 ("prep:range"),
+      label ? MPP_FRAME_RANGE_JPEG : G_MININT32);
   fail_unless_counters_zero (GST_ELEMENT (converter.element), where);
   fail_unless_counters_zero (encoder, where);
 
@@ -255,12 +264,20 @@ GST_START_TEST (test_frames_reach_the_encoder_at_every_common_size)
 {
   Size size = sizes[__i__];
 
-  encode_one ("mpph264enc", size, TRUE, FALSE);
+  encode_one ("mpph264enc", size, TRUE, FALSE, NULL);
   if (__i__ < VARIANT_SIZES) {
-    encode_one ("mpph265enc", size, TRUE, FALSE);
-    encode_one ("mpph264enc", size, TRUE, TRUE);
-    encode_one ("mpph264enc", size, FALSE, FALSE);
+    encode_one ("mpph265enc", size, TRUE, FALSE, NULL);
+    encode_one ("mpph264enc", size, TRUE, TRUE, NULL);
+    encode_one ("mpph264enc", size, FALSE, FALSE, NULL);
   }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_full_range_label_without_primaries_reaches_the_encoder)
+{
+  /* What mppvideodec says about a stream that names everything else. */
+  encode_one ("mpph264enc", sizes[0], TRUE, FALSE, "1:3:5:0");
 }
 
 GST_END_TEST;
@@ -472,6 +489,8 @@ rgaconvert_encoder_suite (void)
   tcase_add_loop_test (test_case,
       test_frames_reach_the_encoder_at_every_common_size, 0,
       G_N_ELEMENTS (sizes));
+  tcase_add_test (test_case,
+      test_full_range_label_without_primaries_reaches_the_encoder);
   tcase_add_loop_test (test_case, test_every_engine_size_fits_the_encoder_offer,
       0, G_N_ELEMENTS (tiers));
   tcase_add_loop_test (test_case,

@@ -127,12 +127,48 @@ GST_START_TEST(test_unspecified_colorimetry_writes_no_cfg_keys) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_partly_named_label_keeps_its_range) {
+  /* range:matrix:transfer:primaries, 0 is unknown and 2 is the H.26x code for
+   * unspecified. Without a range there is still nothing to write. */
+  static const struct {
+    const char *label;
+    gint range, matrix, transfer, primaries;
+  } cases[] = {
+      {"1:3:5:0", MPP_FRAME_RANGE_JPEG, 1, 1, 2},
+      {"1:4:0:0", MPP_FRAME_RANGE_JPEG, 6, 2, 2},
+      {"2:3:0:1", MPP_FRAME_RANGE_MPEG, 1, 2, 1},
+      {"0:3:5:0", INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN},
+  };
+  static const char *factories[] = {"mpph264enc", "mpph265enc"};
+  for (guint i = 0; i < G_N_ELEMENTS(cases) * G_N_ELEMENTS(factories); i++) {
+    guint c = i / G_N_ELEMENTS(factories);
+    mpp_mock_reset();
+    GstHarness *h = gst_harness_new(factories[i % G_N_ELEMENTS(factories)]);
+    fail_unless(h != NULL);
+    gchar *caps = g_strdup_printf(
+        "video/x-raw,format=NV12,width=320,height=240,framerate=30/1,"
+        "colorimetry=(string)%s", cases[c].label);
+    gst_harness_set_src_caps_str(h, caps);
+    g_free(caps);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("prep:range"), cases[c].range);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("prep:colorspace"),
+                           cases[c].matrix);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("prep:colortrc"),
+                           cases[c].transfer);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("prep:colorprim"),
+                           cases[c].primaries);
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
 static Suite *enc_colorimetry_suite(void) {
   Suite *suite = suite_create("enc-colorimetry");
   TCase *test_case = tcase_create("cfg-keys");
   tcase_add_test(test_case, test_601_709_2020_full_and_limited_cfg_keys);
   tcase_add_test(test_case, test_srgb_cold_start_both_codecs);
   tcase_add_test(test_case, test_srgb_color_only_renegotiation_both_codecs);
+  tcase_add_test(test_case, test_partly_named_label_keeps_its_range);
   tcase_add_test(test_case, test_unspecified_colorimetry_writes_no_cfg_keys);
   tcase_add_test(test_case,
                  test_renegotiation_to_unspecified_removes_old_color_cfg);

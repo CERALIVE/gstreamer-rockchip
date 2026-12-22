@@ -9,6 +9,7 @@
 #include <gst/check/gstharness.h>
 #include <gst/gst.h>
 #include <gst/video/gstvideodecoder.h>
+#include <gst/video/video.h>
 #include <rockchip/rk_mpi.h>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@ unsigned mpp_mock_dec_live_output_buffers (void);
 void mpp_mock_dec_track_glist_frees (int enabled);
 unsigned mpp_mock_dec_glist_free_calls (void);
 void mpp_mock_dec_set_frame_format (MppFrameFormat format);
+void mpp_mock_dec_set_color_range (MppFrameColorRange range);
 void mpp_mock_dec_set_put_result (unsigned buffer_full_count, MPP_RET terminal);
 unsigned mpp_mock_dec_put_calls (void);
 unsigned mpp_mock_dec_reset_calls (void);
@@ -1435,6 +1437,111 @@ test_reordered_mixed_pts_output_identity (void)
     g_print ("reordered mixed-PTS output identity: OK\n");
 }
 
+static GstHarness *
+start_labelled_decoder (const gchar * label, MppFrameColorRange range,
+    const gchar * format)
+{
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  GstCaps *caps = gst_caps_from_string (SINK_CAPS_STR);
+
+  g_assert_nonnull (h);
+  gst_util_set_object_arg (G_OBJECT (h->element), "format", format);
+  if (label)
+    gst_caps_set_simple (caps, "colorimetry", G_TYPE_STRING, label, NULL);
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  mpp_mock_dec_set_color_range (range);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  gst_harness_set_src_caps (h, caps);
+  return h;
+}
+
+/* The label on the output caps, and the range an element downstream reads. */
+static gchar *
+decoded_label (GstHarness * h, guint frame, GstVideoColorRange * range)
+{
+  GstVideoInfo info;
+  GstCaps *caps;
+  gchar *label;
+
+  mpp_mock_dec_plan_output (frame, (RK_S64) input_pts (frame), frame + 1);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (frame)), ==,
+      GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (frame + 1));
+  caps = gst_pad_get_current_caps (GST_VIDEO_DECODER_SRC_PAD (h->element));
+  g_assert_nonnull (caps);
+  g_assert_true (gst_video_info_from_caps (&info, caps));
+  *range = GST_VIDEO_INFO_COLORIMETRY (&info).range;
+  label = g_strdup (gst_structure_get_string (gst_caps_get_structure (caps, 0),
+          "colorimetry"));
+  gst_caps_unref (caps);
+  return label;
+}
+
+static void
+test_missing_range_comes_from_the_decoded_frame (void)
+{
+  /* range:matrix:transfer:primaries, 0 is unknown. A label without a matrix
+   * is read as the default one, which is limited range and, at this height,
+   * matrix 4. */
+  static const struct
+  {
+    const gchar *label;
+    MppFrameColorRange frame;
+    const gchar *expected;
+    GstVideoColorRange read;
+  } cases[] = {
+    {"0:3:5:0", MPP_FRAME_RANGE_JPEG, "1:3:5:0", GST_VIDEO_COLOR_RANGE_0_255},
+    {"0:3:5:0", MPP_FRAME_RANGE_MPEG, "2:3:5:0", GST_VIDEO_COLOR_RANGE_16_235},
+    {"0:3:5:0", MPP_FRAME_RANGE_UNSPECIFIED, "0:3:5:0",
+        GST_VIDEO_COLOR_RANGE_UNKNOWN},
+    {"0:0:5:1", MPP_FRAME_RANGE_JPEG, "1:4:5:1", GST_VIDEO_COLOR_RANGE_0_255},
+    {NULL, MPP_FRAME_RANGE_JPEG, "1:4:0:0", GST_VIDEO_COLOR_RANGE_0_255},
+    /* Nothing to gain from a guessed matrix: these already read as limited. */
+    {"0:0:5:1", MPP_FRAME_RANGE_MPEG, "0:0:5:1", GST_VIDEO_COLOR_RANGE_16_235},
+    {NULL, MPP_FRAME_RANGE_MPEG, NULL, GST_VIDEO_COLOR_RANGE_16_235},
+    /* A label that names its range is kept. */
+    {"bt709", MPP_FRAME_RANGE_JPEG, "bt709", GST_VIDEO_COLOR_RANGE_16_235},
+    {"1:3:5:1", MPP_FRAME_RANGE_MPEG, "1:3:5:1", GST_VIDEO_COLOR_RANGE_0_255},
+  };
+  GstVideoColorRange range;
+  GstHarness *h;
+  gchar *label;
+  guint i;
+
+  g_print ("== missing colour range ==\n");
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    h = start_labelled_decoder (cases[i].label, cases[i].frame, "NV12");
+    label = decoded_label (h, 0, &range);
+    g_print ("label %s, frame range %d -> label %s, read as %d\n",
+        GST_STR_NULL (cases[i].label), cases[i].frame, GST_STR_NULL (label),
+        range);
+    g_assert_cmpstr (label, ==, cases[i].expected);
+    g_assert_cmpint (range, ==, cases[i].read);
+    g_free (label);
+    stop_decoder (h);
+  }
+
+  /* A publisher can come back with the other range and the same size and
+   * label, so the input caps do not change. */
+  h = start_labelled_decoder ("0:3:5:0", MPP_FRAME_RANGE_MPEG, "NV12");
+  label = decoded_label (h, 0, &range);
+  g_assert_cmpstr (label, ==, "2:3:5:0");
+  g_free (label);
+  mpp_mock_dec_set_color_range (MPP_FRAME_RANGE_JPEG);
+  label = decoded_label (h, 1, &range);
+  g_assert_cmpstr (label, ==, "1:3:5:0");
+  g_free (label);
+  stop_decoder (h);
+
+  /* The frame's range describes its YUV samples, not an RGB conversion. */
+  h = start_labelled_decoder ("0:3:5:0", MPP_FRAME_RANGE_MPEG, "BGRA8888");
+  label = decoded_label (h, 0, &range);
+  g_assert_cmpstr (label, ==, "0:1:5:0");
+  g_free (label);
+  stop_decoder (h);
+  g_print ("missing colour range: OK\n");
+}
+
 static void
 run_accounting_tests (void)
 {
@@ -1475,6 +1582,7 @@ main (int argc, char **argv)
   g_print ("DMA_DRM peer caps negotiation: SKIP (requires GStreamer >= 1.24)\n");
 #endif
   test_decoder_allocator_requests_dma32 ();
+  test_missing_range_comes_from_the_decoded_frame ();
   run_accounting_tests ();
 
 done:

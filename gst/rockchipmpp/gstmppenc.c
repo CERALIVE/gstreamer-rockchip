@@ -657,7 +657,12 @@ gst_mpp_enc_apply_colorimetry (GstMppEnc * self,
       colorimetry->primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN)
     return TRUE;
 
+  /* A stream may state its range and leave the rest out. H.26x has a code for
+   * that, so keep the range instead of dropping the whole label. */
   switch (colorimetry->matrix) {
+    case GST_VIDEO_COLOR_MATRIX_UNKNOWN:
+      colorspace = MPP_FRAME_SPC_UNSPECIFIED;
+      break;
     case GST_VIDEO_COLOR_MATRIX_BT601:
       colorspace = MPP_FRAME_SPC_SMPTE170M;
       break;
@@ -674,6 +679,9 @@ gst_mpp_enc_apply_colorimetry (GstMppEnc * self,
   }
 
   switch (colorimetry->primaries) {
+    case GST_VIDEO_COLOR_PRIMARIES_UNKNOWN:
+      primaries = MPP_FRAME_PRI_UNSPECIFIED;
+      break;
     case GST_VIDEO_COLOR_PRIMARIES_BT709:
       primaries = MPP_FRAME_PRI_BT709;
       break;
@@ -693,6 +701,9 @@ gst_mpp_enc_apply_colorimetry (GstMppEnc * self,
   }
 
   switch (colorimetry->transfer) {
+    case GST_VIDEO_TRANSFER_UNKNOWN:
+      transfer = MPP_FRAME_TRC_UNSPECIFIED;
+      break;
     case GST_VIDEO_TRANSFER_BT601:
       transfer = MPP_FRAME_TRC_SMPTE170M;
       break;
