@@ -170,6 +170,7 @@ static atomic_uint enc_destroy_calls;
 static atomic_int dec_enabled;
 static atomic_int dec_color_range;
 static atomic_int dec_info_change_sent;
+static atomic_int dec_info_change_unready;
 static atomic_uint dec_queued;
 static atomic_uint dec_outputs;
 static atomic_uint dec_eos_seen;
@@ -198,6 +199,9 @@ static atomic_uint dec_glist_free_calls;
 static atomic_int dec_output_plan_armed[DEC_OUTPUT_PLAN_CAPACITY];
 static RK_S64 dec_output_plan_pts[DEC_OUTPUT_PLAN_CAPACITY];
 static uint8_t dec_output_plan_identity[DEC_OUTPUT_PLAN_CAPACITY];
+static atomic_int dec_size_plan_armed[DEC_OUTPUT_PLAN_CAPACITY];
+static RK_U32 dec_size_plan_width[DEC_OUTPUT_PLAN_CAPACITY];
+static RK_U32 dec_size_plan_height[DEC_OUTPUT_PLAN_CAPACITY];
 static atomic_uint internal_group_types;
 static atomic_uint jpeg_input_timeouts_remaining;
 static atomic_int jpeg_input_timeout_result;
@@ -409,6 +413,11 @@ static MockFrame *dec_new_frame(RK_S64 pts, RK_U32 info_change,
     f->buffer = dec_new_output_buffer(identity);
   return f;
 }
+static MPP_RET dec_report_info_change(MppFrame *p) {
+  atomic_store(&dec_info_change_unready, 1);
+  *p = (MppFrame)dec_new_frame(-1, 1, 0);
+  return *p ? MPP_OK : MPP_NOK;
+}
 static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
   (void)c;
   if (!p)
@@ -418,18 +427,26 @@ static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
     return MPP_NOK;
   if (atomic_load(&dec_output_paused))
     return MPP_OK;
+  /* MPP decodes nothing of a new size until the caller says it is ready. */
+  if (atomic_load(&dec_info_change_unready))
+    return MPP_OK;
 
   if (!atomic_load(&dec_info_change_sent)) {
     int unsent = 0;
     if (!atomic_load(&dec_queued))
       return MPP_OK;
-    if (atomic_compare_exchange_strong(&dec_info_change_sent, &unsent, 1)) {
-      *p = (MppFrame)dec_new_frame(-1, 1, 0);
-      return *p ? MPP_OK : MPP_NOK;
-    }
+    if (atomic_compare_exchange_strong(&dec_info_change_sent, &unsent, 1))
+      return dec_report_info_change(p);
   }
 
   unsigned queued = atomic_load(&dec_queued);
+  unsigned next = atomic_load(&dec_outputs);
+  if (queued && next < DEC_OUTPUT_PLAN_CAPACITY &&
+      atomic_exchange(&dec_size_plan_armed[next], 0)) {
+    dec_width = dec_size_plan_width[next];
+    dec_height = dec_size_plan_height[next];
+    return dec_report_info_change(p);
+  }
   while (queued &&
          !atomic_compare_exchange_weak(&dec_queued, &queued, queued - 1))
     ;
@@ -514,7 +531,8 @@ static MPP_RET control(MppCtx c, MpiCmd cmd, MppParam p) {
   } else if (cmd == MPP_ENC_SET_IDR_FRAME) {
     control_counts[4]++;
     atomic_store(&enc_force_idr_pending, 1);
-  }
+  } else if (cmd == MPP_DEC_SET_INFO_CHANGE_READY)
+    atomic_store(&dec_info_change_unready, 0);
   FILE *f = fopen(
       getenv("MPP_MOCK_LOG") ? getenv("MPP_MOCK_LOG") : "mpp-mock.log", "a");
   if (f) {
@@ -1408,6 +1426,7 @@ void mpp_mock_dec_arm(unsigned width, unsigned height) {
   atomic_store(&dec_frame_format, MPP_FMT_YUV420SP);
   atomic_store(&dec_color_range, MPP_FRAME_RANGE_UNSPECIFIED);
   atomic_store(&dec_info_change_sent, 0);
+  atomic_store(&dec_info_change_unready, 0);
   atomic_store(&dec_queued, 0);
   atomic_store(&dec_outputs, 0);
   atomic_store(&dec_eos_seen, 0);
@@ -1436,6 +1455,7 @@ void mpp_mock_dec_arm(unsigned width, unsigned height) {
     atomic_store(&dec_output_plan_armed[i], 0);
     dec_output_plan_pts[i] = 0;
     dec_output_plan_identity[i] = 0;
+    atomic_store(&dec_size_plan_armed[i], 0);
   }
   atomic_store(&internal_group_types, 0);
   atomic_store(&jpeg_input_timeouts_remaining, 0);
@@ -1484,6 +1504,15 @@ void mpp_mock_dec_plan_output(unsigned ordinal, RK_S64 pts,
   dec_output_plan_pts[ordinal] = pts;
   dec_output_plan_identity[ordinal] = (uint8_t)identity;
   atomic_store(&dec_output_plan_armed[ordinal], 1);
+}
+/* This picture and later ones have the new size, reported by an info change. */
+void mpp_mock_dec_plan_size(unsigned ordinal, unsigned width,
+                            unsigned height) {
+  if (ordinal >= DEC_OUTPUT_PLAN_CAPACITY)
+    abort();
+  dec_size_plan_width[ordinal] = (RK_U32)width;
+  dec_size_plan_height[ordinal] = (RK_U32)height;
+  atomic_store(&dec_size_plan_armed[ordinal], 1);
 }
 void mpp_mock_dec_set_output_buffers(int enabled) {
   atomic_store(&dec_output_buffers_enabled, !!enabled);

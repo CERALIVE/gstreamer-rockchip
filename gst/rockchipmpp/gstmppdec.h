@@ -97,6 +97,9 @@ struct _GstMppDec
 
   GQueue *ready_frames;
 
+  /* MPP reported a change while a frame with the old caps was held */
+  gboolean info_change_pending;
+
   MppCodingType mpp_type;
   MppCtx mpp_ctx;
   MppApi *mpi;

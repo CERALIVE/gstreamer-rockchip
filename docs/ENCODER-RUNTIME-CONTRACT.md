@@ -371,6 +371,17 @@ ones are set, so each picture keeps its own label.
 `tests/check/rgaconvert-encoder.c` cover these rules against the mock MPP. No
 board has played such a stream yet.
 
+The size can also change in mid-stream without new input caps, because
+`h264parse` and `h265parse` keep the size that their own input caps name. MPP
+reports this as an info change before the first picture of the new size. If
+`mppvideodec` still holds a picture, it waits for that first usable picture,
+sends the held one under the old caps and then sets the new ones. It does not
+send the held picture as soon as MPP reports the change, because MPP may still
+read it: VP9 can predict a picture from one of another size. Up to
+`1.14.4+ceralive.8` the new caps came first, so `rgaconvert` refused the held
+picture. `tests/mpp_decoder_seam.c` covers this against the mock MPP. The fix has
+not run on a board yet.
+
 sRGB transfer is also supported: GStreamer `GST_VIDEO_TRANSFER_SRGB` (enum 7)
 maps to `MPP_FRAME_TRC_IEC61966_2_1` (H.26x transfer code 13). The discriminating
 `2:4:7:1` tuple writes `prep:colorspace=6`, `prep:colorprim=1`,
