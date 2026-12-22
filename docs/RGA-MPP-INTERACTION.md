@@ -753,7 +753,18 @@ writes straight into the encoder's own MPP pool with no intermediate. Only when
 no downstream DMA-BUF pool exists does the element create its own dma-heap pool,
 `system-uncached` first and `system` as fallback.
 
-Its pools round width and height up to 16 (`GST_RGA_DMA_HEAP_ALIGNMENT`), and
+The encoder's pool carries row padding (1080 becomes 1088, 852 becomes 864), but
+`GstVideoBufferPool` ignores padding until the pool's user also asks for
+`GstVideoMeta`. `gst_rga_convert_pad_peer_pool()` asks for it, when the peer says
+it reads that meta, and rounds the row up to 16 pixels if the offered padding is
+not enough. Up to `1.14.4+ceralive.8` nothing asked, so the encoder's pool gave
+tight rows and every output whose width is not a multiple of 16 was refused,
+1080x1920 included. DMA_DRM pools keep the peer's configuration.
+`tests/check/rgaconvert-encoder.c` links `rgaconvert` to the real encoder
+elements and covers every size the engine can request. It fakes the RGA device,
+so it proves the requests, not the pixels.
+
+The element's own pools round width and height up to 16 (`GST_RGA_DMA_HEAP_ALIGNMENT`), and
 `propose_allocation` publishes that padding as `GstVideoAlignment` so upstream
 allocates a buffer RGA can address. This is distinct from, and must not be
 confused with, the MPP encoder's own 1080→1088 alignment, which remains its own

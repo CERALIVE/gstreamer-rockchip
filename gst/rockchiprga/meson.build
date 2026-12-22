@@ -71,4 +71,28 @@ if mpp_dep.found()
     ],
     workdir : meson.project_build_root(),
     is_parallel : false)
+
+  rgaconvert_encoder = executable('rgaconvert-encoder',
+    ['../../tests/check/rgaconvert-encoder.c', 'gstrgaconvert.c',
+     'gstrgautil.c', '../rockchipmpp/gstmppconversionstats.c',
+     '../rockchipmpp/gstmpprgabackend.c', '../rockchipmpp/gstmpprgatuple.c'],
+    c_args : [gst_rockchip_args, '-Wextra', '-DHAVE_RGA',
+              '-DGST_MPP_RGA_ENABLE_IM2D'],
+    include_directories : [configinc, rockchiprga_inc],
+    dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep,
+                    rga_dep],
+    link_with : mock_mpp)
+  test('rockchiprga rgaconvert into the encoder buffer offer',
+    rgaconvert_encoder,
+    depends : [rockchipmpp, mock_mpp],
+    env : [
+      'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+      'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-rgaconvert.log',
+      'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+      'GST_MPP_ALLOW_CPU_COPY=0',
+      'GST_MPP_NO_RGA=1',
+    ],
+    timeout : 300,
+    workdir : meson.project_build_root(),
+    is_parallel : false)
 endif

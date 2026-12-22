@@ -1095,6 +1095,36 @@ gst_rga_convert_propose_allocation (GstBaseTransform * transform,
   return proposed_pool || parent_result;
 }
 
+/* A video pool ignores the padding its owner configured until the user asks
+ * for GstVideoMeta as well. RGA reads rows in multiples of 16 pixels, so take
+ * the peer's padding and round its rows up where that is not enough. */
+static void
+gst_rga_convert_pad_peer_pool (GstRgaConvert * self, GstBufferPool * pool,
+    const GstVideoInfo * info)
+{
+  GstVideoAlignment padding;
+  GstStructure *config;
+  guint width;
+
+  if (!gst_buffer_pool_has_option (pool, GST_BUFFER_POOL_OPTION_VIDEO_META) ||
+      !gst_buffer_pool_has_option (pool,
+          GST_BUFFER_POOL_OPTION_VIDEO_ALIGNMENT))
+    return;
+
+  config = gst_buffer_pool_get_config (pool);
+  gst_video_alignment_reset (&padding);
+  gst_buffer_pool_config_get_video_alignment (config, &padding);
+  width = GST_VIDEO_INFO_WIDTH (info) + padding.padding_right;
+  padding.padding_right += GST_ROUND_UP_N (width, GST_RGA_DMA_HEAP_ALIGNMENT) -
+      width;
+  gst_buffer_pool_config_add_option (config, GST_BUFFER_POOL_OPTION_VIDEO_META);
+  gst_buffer_pool_config_add_option (config,
+      GST_BUFFER_POOL_OPTION_VIDEO_ALIGNMENT);
+  gst_buffer_pool_config_set_video_alignment (config, &padding);
+  if (!gst_buffer_pool_set_config (pool, config))
+    GST_WARNING_OBJECT (self, "%" GST_PTR_FORMAT " refused padded rows", pool);
+}
+
 static gboolean
 gst_rga_convert_decide_allocation (GstBaseTransform * transform,
     GstQuery * query)
@@ -1174,6 +1204,16 @@ gst_rga_convert_decide_allocation (GstBaseTransform * transform,
     if (allocator)
       gst_query_add_allocation_param (query, allocator, &params);
     gst_structure_free (config);
+    gst_object_unref (pool);
+  }
+
+  /* A DMA_DRM pool other than our own describes buffers without planes. */
+  if (selected != G_MAXUINT && memory != GST_RGA_MEMORY_DMA_DRM &&
+      gst_query_find_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL)) {
+    GstBufferPool *pool;
+
+    gst_query_parse_nth_allocation_pool (query, 0, &pool, NULL, NULL, NULL);
+    gst_rga_convert_pad_peer_pool (self, pool, &info);
     gst_object_unref (pool);
   }
 
