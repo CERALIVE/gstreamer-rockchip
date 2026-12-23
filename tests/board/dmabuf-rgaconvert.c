@@ -14,7 +14,7 @@
 
 typedef struct
 {
-  gboolean seen;
+  guint seen;
   gboolean dmabuf;
 } OutputCheck;
 
@@ -82,8 +82,8 @@ on_handoff (GstElement * identity, GstBuffer * buffer, gpointer user_data)
       gst_buffer_peek_memory (buffer, 0) : NULL;
 
   (void) identity;
-  check->seen = TRUE;
-  check->dmabuf = memory && gst_is_dmabuf_memory (memory);
+  check->seen++;
+  check->dmabuf = check->dmabuf && memory && gst_is_dmabuf_memory (memory);
 }
 
 static gboolean
@@ -142,8 +142,10 @@ report_bus_result (GstElement * pipeline)
 int
 main (int argc, char **argv)
 {
-  const guint input_width = 1280;
-  const guint input_height = 720;
+  const gboolean preview = argc == 8 && strcmp (argv[7], "fit-preview") == 0;
+  const guint input_width = preview ? 1920 : 1280;
+  const guint input_height = preview ? 1080 : 720;
+  const guint frames = preview ? 8 : 1;
   const char *input_path;
   const char *input_format;
   const char *output_path;
@@ -164,7 +166,7 @@ main (int argc, char **argv)
   GstAllocator *allocator;
   GstBuffer *buffer;
   GstMemory *memory;
-  OutputCheck output_check = { 0, };
+  OutputCheck output_check = { 0, TRUE };
   guint64 fallback = G_MAXUINT64;
   guint64 dropped = G_MAXUINT64;
   guint64 rejected = G_MAXUINT64;
@@ -184,7 +186,7 @@ main (int argc, char **argv)
   output_format = argv[4];
   output_width = (guint) g_ascii_strtoull (argv[5], NULL, 10);
   output_height = (guint) g_ascii_strtoull (argv[6], NULL, 10);
-  operation = argv[7];
+  operation = preview ? "fit" : argv[7];
 
   gst_init (&argc, &argv);
   gst_input_format = gst_video_format_from_string (input_format);
@@ -251,12 +253,18 @@ main (int argc, char **argv)
       gst_input_format, input_width, input_height,
       GST_VIDEO_INFO_N_PLANES (&input_info), input_info.offset,
       input_info.stride);
-  GST_BUFFER_PTS (buffer) = 0;
   GST_BUFFER_DURATION (buffer) = GST_SECOND;
   g_print ("INPUT_DMABUF=%u INPUT_MEMORIES=%u\n",
       gst_is_dmabuf_memory (memory), gst_buffer_n_memory (buffer));
 
-  passed = gst_app_src_push_buffer (GST_APP_SRC (source), buffer) == GST_FLOW_OK;
+  passed = TRUE;
+  for (guint i = 0; passed && i < frames; i++) {
+    GstBuffer *frame = i + 1 == frames ?
+        g_steal_pointer (&buffer) : gst_buffer_copy (buffer);
+    GST_BUFFER_PTS (frame) = i * GST_SECOND;
+    passed = gst_app_src_push_buffer (GST_APP_SRC (source), frame) == GST_FLOW_OK;
+  }
+  gst_clear_buffer (&buffer);
   passed = passed && gst_app_src_end_of_stream (GST_APP_SRC (source)) ==
       GST_FLOW_OK && report_bus_result (pipeline);
   g_object_get (dut, "conversion-fallback-frames", &fallback,
@@ -272,6 +280,6 @@ main (int argc, char **argv)
   gst_element_set_state (pipeline, GST_STATE_NULL);
   gst_object_unref (pipeline);
 
-  return passed && output_check.seen && output_check.dmabuf && fallback == 0 &&
+  return passed && output_check.seen == frames && output_check.dmabuf && fallback == 0 &&
       dropped == 0 && rejected == 0 && csc_fallback == 0 ? 0 : 1;
 }

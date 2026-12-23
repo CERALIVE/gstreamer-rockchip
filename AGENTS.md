@@ -91,6 +91,7 @@ in both built MPP/RGA plugins. It is the complete gate authority.
 - PRs target CERALIVE/gstreamer-rockchip main, never fork parents; retain only CERALIVE origin at rest. No AI attribution trailers.
 - Never pre-create release tags; independently verify archive checksums before pinning and APT index/package bytes after reindex.
 - Probe `/dev/rga` driver version before use; librga init alone is insufficient. Preserve per-operation/format-pair blit health.
+- Fit bars require 1:1 copies, including turned canvases. See [fit limits](docs/RGA-MPP-INTERACTION.md#fitting-a-picture).
 - Resolve Opt dynamically with a retained GModule handle, never link it; build against >=1.10.5 headers and retain legacy rollback.
 - Async/cache/fault-bridge opt-ins stay default-off; defaults require their own in-element/end-to-end hardware evidence.
 - Keep buffers/leases until terminal fences, including quarantine; never evict live leases or free unresolved frames at stop.

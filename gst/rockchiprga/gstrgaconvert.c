@@ -122,6 +122,7 @@ struct _GstRgaConvert
   GstMppRgaBackend *backend;
   GstAllocator *allocator;
   GstBuffer *black;
+  guint black_pixels;
   GstVideoFormat black_format;
   GstVideoColorRange black_range;
   GstRgaRotation rotation;
@@ -1907,6 +1908,7 @@ typedef struct
   FitJob jobs[5];               /* two bars, reduction, picture, rotation */
   guint count;
   GstBuffer *tile, *intermediate, *canvas;
+  gint tile_pitch, tile_rows;
 } FitPlan;
 
 static void
@@ -2045,8 +2047,6 @@ fit_reduce (GstRgaConvert * self, FitPlan * plan, FitJob * picture,
   return TRUE;
 }
 
-#define BLACK_SIDE 512
-
 /* Only this immutable source is CPU-written. The output and both scratch
  * surfaces stay in DMA throughout, even with debug staging enabled. */
 static gint
@@ -2056,7 +2056,7 @@ fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * in,
   GstVideoFormat format = GST_VIDEO_INFO_FORMAT (out);
   GstVideoColorRange range = out->colorimetry.range;
   GstMapInfo map = GST_MAP_INFO_INIT;
-  const guint pixels = BLACK_SIDE * BLACK_SIDE;
+  const guint pixels = plan->tile_pitch * plan->tile_rows;
   g_autoptr (GstBuffer) old = NULL;
   gint fd;
 
@@ -2071,13 +2071,15 @@ fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * in,
   if (format == GST_VIDEO_FORMAT_BGRA)
     range = GST_VIDEO_COLOR_RANGE_0_255;
   g_mutex_lock (&self->lock);
-  if (self->black && self->black_format == format && self->black_range == range)
+  /* Uniform planes can change shape, but not their chroma offset. */
+  if (self->black && self->black_format == format && self->black_range == range &&
+      self->black_pixels == pixels)
     plan->tile = gst_buffer_ref (self->black);
   g_mutex_unlock (&self->lock);
   if (plan->tile)
     return gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (plan->tile, 0));
 
-  fd = fit_allocate (self, &plan->tile, format, BLACK_SIDE, BLACK_SIDE);
+  fd = fit_allocate (self, &plan->tile, format, plan->tile_pitch, plan->tile_rows);
   if (fd < 0 || !gst_buffer_map (plan->tile, &map, GST_MAP_WRITE))
     return -1;
   if (format == GST_VIDEO_FORMAT_BGRA) {
@@ -2093,6 +2095,7 @@ fit_black_tile (GstRgaConvert * self, FitPlan * plan, const GstVideoInfo * in,
   if (!self->flushing) {
     old = self->black;
     self->black = gst_buffer_ref (plan->tile);
+    self->black_pixels = pixels;
     self->black_format = format;
     self->black_range = range;
   }
@@ -2115,11 +2118,13 @@ fit_bar (FitPlan * plan, const FitJob * picture, gint fd, im_rect rect)
   r = &bar->request;
   r->src_fd = fd;
   r->src_format = r->dst_format;
-  r->src_width = r->src_height = BLACK_SIDE;
-  r->src_wstride = r->src_hstride = BLACK_SIDE;
+  r->src_width = r->src_wstride = plan->tile_pitch;
+  r->src_height = r->src_hstride = plan->tile_rows;
   r->src_x = r->src_y = 0;
-  r->src_rect_width = MAX (68, 2 * ((rect.width + 15) / 16));
-  r->src_rect_height = MAX (2, 2 * ((rect.height + 15) / 16));
+  /* Bypass both RGA3 scaler axes. Enlarging even a uniform source can
+   * introduce coloured pixels inside the bar on RK3588. */
+  r->src_rect_width = rect.width;
+  r->src_rect_height = rect.height;
   r->dst_x = rect.x;
   r->dst_y = rect.y;
   r->dst_rect_width = rect.width;
@@ -2143,14 +2148,25 @@ fit_plan_jobs (GstRgaConvert * self, FitPlan * plan, FitJob picture,
   gint right = r->dst_width - x - w, bottom = r->dst_height - y - h;
 
   if (right || bottom) {
-    gint tile = fit_black_tile (self, plan, input, output);
+    gboolean turn = right && x < 68;
+    gint tile;
 
+    /* Even centering gives the spare pair to the right or bottom, so
+     * that bar also covers the first one. Thin sides are painted turned. */
+    plan->tile_pitch = GST_ROUND_UP_16 (right ? right : w);
+    plan->tile_rows = GST_ROUND_UP_16 (right ? h : bottom);
+    if (turn) {
+      gint pitch = plan->tile_pitch;
+      plan->tile_pitch = plan->tile_rows;
+      plan->tile_rows = pitch;
+    }
+    tile = fit_black_tile (self, plan, input, output);
     if (tile < 0)
       return FALSE;
     /* On the clockwise canvas the left bar becomes the top bar. Keep the
      * asymmetric spare pair on the right by using the original x, not a
      * second centering calculation. Output flip axes turn with the canvas. */
-    if (right && x < 68) {
+    if (turn) {
       gint fd = fit_allocate (self, &plan->canvas, picture.dst,
           r->dst_height, r->dst_width);
 
