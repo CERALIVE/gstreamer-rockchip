@@ -7,7 +7,7 @@
 # is deterministic for a given pattern, caps and buffer index, so the two legs
 # start from identical pixels without shipping a fixture.
 #
-# Every geometry in the matrix is a multiple of 16 on BOTH axes. That is load
+# Every PSNR geometry is a multiple of 16 on BOTH axes. That is load
 # bearing, not tidiness: the element's DMA-BUF pool rounds width and height up
 # to 16, so a non-aligned geometry would pad the hardware buffer, filesink would
 # write the padding, and the byte-for-byte comparison against the unpadded
@@ -16,7 +16,8 @@
 # GStreamer 1.22 videotestsrc does not honour a downstream DMA-BUF allocation
 # proposal. The board helper therefore imports the generated source bytes into a
 # dma-heap allocation and pushes one explicitly annotated DMA-BUF through appsrc.
-# It also observes the DUT output buffer and refuses non-DMA-BUF memory.
+# It also observes DUT output and refuses non-DMA-BUF memory. The extra
+# fit-preview cells reuse a 1920x1080 DMA-BUF for eight frames.
 #
 # PSNR is a fidelity measure, not an equality test: RGA's fixed-function chroma
 # resampling does not match libgstvideo's, so an exact match is not expected on
@@ -257,6 +258,13 @@ run_cell() {
 	chroma=$(sed -nE 's/.*chroma=([^ ]+).*/\1/p' <<<"$psnr_line")
 	worst=$(sed -nE 's/.*worst=([^ ]+).*/\1/p' <<<"$psnr_line")
 
+	if [[ "$operation" == fit* ]] &&
+		! d5_check_bars "$hw_raw" "$out_w" "$out_h" "$6" "$7" "$8" "$9" 1; then
+		record_cell "$operation" "$in_format" "$out_format" "$out_w" "$out_h" \
+			FAIL "$luma" "$chroma" "$fallback" "$dropped" 'nonblack or missing fit bars'
+		return 1
+	fi
+
 	if [[ "$fallback" -ne 0 || "$dropped" -ne 0 ]]; then
 		record_cell "$operation" "$in_format" "$out_format" "$out_w" "$out_h" \
 			FAIL "$luma" "$chroma" "$fallback" "$dropped" 'conversion left the silicon path'
@@ -278,6 +286,20 @@ run_cell() {
 
 result=0
 d5_matrix run_cell || result=1
+
+# Reproduce the preview and program jobs on consecutive frames. Unlike the
+# PSNR pairs these include padded rows or columns and asymmetric margins.
+check_preview() {
+	local w=$1 h=$2 raw="$remote_scratch/$1x$2.raw"
+	local file="$REPORT_DIR/$1x$2.raw"
+	d5_gst_ssh "timeout 25 '$remote_scratch/dmabuf-rgaconvert' '$remote_scratch/preview.input' NV12 '$raw' NV12 '$w' '$h' fit-preview" &&
+		board_scp "$BOARD_TARGET:$raw" "$file" &&
+		d5_check_bars "$file" "$w" "$h" 0 "$3" "$w" "$4" 8
+}
+d5_gst_ssh "timeout 25 gst-launch-1.0 -q videotestsrc num-buffers=1 pattern=smpte ! video/x-raw,format=NV12,width=1920,height=1080,colorimetry=bt709 ! filesink location='$remote_scratch/preview.input'" || result=1
+check_preview 480 360 44 270 || result=1
+check_preview 1080 1920 656 608 || result=1
+check_preview 360 640 218 202 || result=1
 
 printf '\n== conversion matrix ==\n'
 cat "$matrix"

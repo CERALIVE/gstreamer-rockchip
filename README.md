@@ -252,6 +252,7 @@ remains debug-only behind the same `GST_MPP_ALLOW_CPU_COPY=1` switch.
 Set [`fit=true`](docs/RGA-MPP-INTERACTION.md#fitting-a-picture) before PAUSED
 to keep the cropped picture's display aspect ratio and paint black bars
 inside a square-pixel NV12 or BGRA canvas. Fit requires DMA-BUF on both sides.
+Each bar is a 1:1 hardware copy from a cached black source, never an enlargement.
 Its host checks cover requests and ownership, not RK3588 pixel quality.
 
 Color conversion uses the negotiated YUV matrix and range, including GStreamer's

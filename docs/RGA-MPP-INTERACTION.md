@@ -80,12 +80,17 @@ and 4 for BGRA/RGBA. Use padded video metadata, not a wider visible picture:
 1080 and 606 pixels can use NV12 pitches of 1088 and 608. Fit never stages
 system memory, even in debug mode.
 
-1. `fit_black_tile()` writes only a private 512 by 512 source. NV12 uses
+1. `fit_black_tile()` writes only a private source sized for the larger
+   bar in drawing orientation, padded to 16 pixels on each axis. NV12 uses
    luma 16 for limited range or 0 for full range and chroma 128. If the
    output states no range, a YUV input's range decides, because RGA copies
    YUV to YUV without converting it; otherwise the bars are limited range.
-   BGRA uses opaque black. Reuse the tile until its format or range changes,
-   but copy every bar on every frame.
+   BGRA uses opaque black. Reuse the tile while its format, range and
+   padded pixel count match. Copy each bar 1:1 on every frame to bypass
+   both scaler axes. Enlarging a constant source produced coloured marks
+   on Orange Pi 5+, including two full rows in a 480x360 preview. RGA3
+   does not offer colour fill. The largest source is 4096 by 2048 pixels
+   (12 MiB NV12 or 32 MiB BGRA), not a full additional canvas.
 2. `fit_reduce()` adds one NV12 pass when a reduction exceeds 8x on either
    rotated axis. Each pass must fit the 1/8 to 8 scale limits. A direct
    enlargement over 8x still gets the backend's original answer, not a
@@ -100,7 +105,8 @@ system memory, even in debug mode.
 flush. The pending frame retains scratch through terminal fence completion,
 including quarantine. Host checks inspect tile bytes and requests, not
 hardware output. The d5 NV12 fit cells compare 60-row, 160-column and
-32-column bars against a square-pixel reference. The
+32-column bars against a square-pixel reference and check every visible
+bar sample for limited black and neutral chroma. The
 [2026-12-21 board results](../tests/board/DRILL-RESULTS.md#2026-12-21-rgaconvert-picture-fit-on-rock-5b-and-orange-pi-5-partial)
 record sustained SRT passes and RTMP delivery failures on both ROCK 5B+
 and Orange Pi 5+. Neither those runs nor earlier d5 results qualify the
