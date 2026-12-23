@@ -1476,9 +1476,6 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
 
   gst_mpp_dec_update_interlace_mode (decoder, buffer, mode);
 
-  /* HACK: Mark lockable to avoid copying in make_writable() while shared */
-  GST_MINI_OBJECT_FLAG_SET (buffer, GST_MINI_OBJECT_FLAG_LOCKABLE);
-
   gst_buffer_replace (&frame->output_buffer, buffer);
   gst_buffer_unref (buffer);
 

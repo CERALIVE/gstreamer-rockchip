@@ -382,6 +382,12 @@ read it: VP9 can predict a picture from one of another size. Up to
 picture. `tests/mpp_decoder_seam.c` covers this against the mock MPP. The fix has
 not run on a board yet.
 
+The one-picture hold protects pixels while MPP may still read them. Once a
+picture leaves the decoder, its buffer header follows normal copy-on-write
+rules. Marking it `LOCKABLE` lets `videorate` overwrite the timestamp and GAP
+flag of an already queued picture when repeating it. `tests/mpp_decoder_seam.c`
+checks that the two timestamps stay distinct while the pixels remain shared.
+
 sRGB transfer is also supported: GStreamer `GST_VIDEO_TRANSFER_SRGB` (enum 7)
 maps to `MPP_FRAME_TRC_IEC61966_2_1` (H.26x transfer code 13). The discriminating
 `2:4:7:1` tuple writes `prep:colorspace=6`, `prep:colorprim=1`,

@@ -716,6 +716,50 @@ finish_decoder (GstHarness * h)
 }
 
 static void
+test_repeat_preserves_queued_timestamp (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstHarness *rate = gst_harness_new ("videorate");
+  GstBuffer *first, *repeat;
+  guint i;
+
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_plan_output (0, -1, 1);
+  mpp_mock_dec_plan_output (1, input_pts (3), 2);
+  for (i = 0; i < 2; i++)
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (3 * i)), ==,
+        GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (2));
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+
+  /* Leave both 30 Hz slots queued until videorate has stamped the repeat. */
+  g_object_set (rate->element, "skip-to-first", TRUE, NULL);
+  gst_harness_set_src_caps (rate,
+      gst_pad_get_current_caps (GST_VIDEO_DECODER_SRC_PAD (h->element)));
+  for (i = 0; i < 2; i++) {
+    GstBuffer *picture = gst_harness_try_pull (h);
+
+    g_assert_nonnull (picture);
+    g_assert_cmpint (gst_harness_push (rate, picture), ==, GST_FLOW_OK);
+  }
+  first = gst_harness_try_pull (rate);
+  repeat = gst_harness_try_pull (rate);
+  g_assert_nonnull (first);
+  g_assert_nonnull (repeat);
+  g_assert_cmpuint (GST_BUFFER_PTS (first), ==, input_pts (0));
+  g_assert_cmpuint (GST_BUFFER_PTS (repeat), ==, input_pts (1));
+  g_assert_false (GST_BUFFER_FLAG_IS_SET (first, GST_BUFFER_FLAG_GAP));
+  g_assert_true (GST_BUFFER_FLAG_IS_SET (repeat, GST_BUFFER_FLAG_GAP));
+  g_assert_true (gst_buffer_peek_memory (first, 0) ==
+      gst_buffer_peek_memory (repeat, 0));
+  gst_buffer_unref (first);
+  g_assert_cmpuint (output_identity (repeat), ==, 1);
+  gst_buffer_unref (repeat);
+  gst_harness_teardown (rate);
+  stop_decoder (h);
+}
+
+static void
 test_video_drain_classifies_put_packet_errors (void)
 {
   GstHarness *h;
@@ -1902,6 +1946,7 @@ main (int argc, char **argv)
   test_put_packet_result_drives_fullness ();
   test_video_drain_classifies_put_packet_errors ();
   test_drain_finishes_retained_tail_frame ();
+  test_repeat_preserves_queued_timestamp ();
   test_reset_frees_copied_frame_list ();
   test_video_drain_failure_survives_concurrent_output_completion ();
   test_jpeg_input_timeout_is_retried ();
