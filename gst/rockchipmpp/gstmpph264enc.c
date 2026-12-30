@@ -640,7 +640,7 @@ gst_mpp_h264_enc_handle_frame (GstVideoEncoder * encoder,
   if (G_UNLIKELY (gst_mpp_enc_check_input (encoder) != GST_FLOW_OK))
     return pclass->handle_frame (encoder, frame);
 
-  if (G_UNLIKELY (!gst_mpp_h264_enc_apply_properties (encoder))) {
+  if (G_UNLIKELY (!gst_mpp_enc_apply_before_frame (encoder))) {
     gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_NOT_NEGOTIATED;
   }
@@ -652,6 +652,7 @@ static void
 gst_mpp_h264_enc_init (GstMppH264Enc * self)
 {
   self->parent.mpp_type = MPP_VIDEO_CodingAVC;
+  self->parent.apply_codec_properties = gst_mpp_h264_enc_apply_properties;
 
   self->profile = DEFAULT_PROP_PROFILE;
   self->level = DEFAULT_PROP_LEVEL;

@@ -128,6 +128,7 @@ struct _GstMppEnc
   /* Set when width/height changes while the encoder is already running, so the
    * next frame reconfigures the scaler in place instead of rejecting the change. */
   gboolean res_dirty;
+    gboolean (*apply_codec_properties) (GstVideoEncoder * encoder);
 
   /* Temporal SVC. 0/1 = off (flat IPPP), 2/3/4 = tsvc2/tsvc3/tsvc4
    * hierarchical-P. Higher temporal layers are non-reference, so a downstream
@@ -184,6 +185,20 @@ struct _GstMppEnc
   g_mutex_lock (&GST_MPP_ENC (encoder)->prop_mutex)
 #define GST_MPP_ENC_PROP_UNLOCK(encoder) \
   g_mutex_unlock (&GST_MPP_ENC (encoder)->prop_mutex)
+
+/* A pending resize must drain old pictures before applying live settings. */
+static inline gboolean
+gst_mpp_enc_apply_before_frame (GstVideoEncoder * encoder)
+{
+  GstMppEnc *self = GST_MPP_ENC (encoder);
+  gboolean resizing;
+
+  GST_MPP_ENC_PROP_LOCK (encoder);
+  resizing = self->res_dirty;
+  GST_MPP_ENC_PROP_UNLOCK (encoder);
+
+  return resizing || self->apply_codec_properties (encoder);
+}
 
 typedef void (*GstMppEncSnapshotPropertiesFunc) (GstVideoEncoder * encoder,
     gpointer snapshot);

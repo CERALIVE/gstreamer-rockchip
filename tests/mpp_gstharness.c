@@ -1,4 +1,5 @@
 #include "config.h"
+#include "mock_mpp.h"
 
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
@@ -2039,8 +2040,8 @@ GST_START_TEST(test_auto_bitrate_recomputes_for_runtime_resolution_property) {
 
   /* The rescale itself needs real RGA hardware, so these pushes are expected to
    * fail downstream of the config work; the assertion is on what reached MPP,
-   * not on the flow return. The first frame runs apply_pending_resolution, the
-   * second is when the re-derived config is applied. */
+   * not on the flow return. The first frame applies the new config and
+   * later pushes must keep it. */
   for (guint i = 1; i < 4; i++) {
     GstBuffer *frame = gst_buffer_new_allocate(NULL, 115200, NULL);
     fail_unless(frame != NULL);
@@ -2054,6 +2055,42 @@ GST_START_TEST(test_auto_bitrate_recomputes_for_runtime_resolution_property) {
   fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"),
                          160 * 120 / 8 * 30);
   gst_harness_teardown(h);
+}
+GST_END_TEST
+
+static void check_first_resized_picture(const char *factory, gboolean avc) {
+  mpp_mock_reset();
+  mpp_mock_rga_set_enabled(TRUE);
+  GstHarness *h = gst_harness_new(factory);
+  fail_unless(h != NULL);
+  g_object_set(h->element, "width", 1280, "height", 720, "zero-copy-pkt",
+               FALSE, NULL);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1");
+  for (guint i = 0; i < 2; i++) {
+    if (i)
+      g_object_set(h->element, "width", 1920, "height", 1080, NULL);
+    push_sized_frame(h, i, 1920 * 1080 * 3 / 2, 60);
+    GstBuffer *out = gst_harness_pull(h);
+    fail_unless(out != NULL);
+    gst_buffer_unref(out);
+    MockEncPicture pic;
+    fail_unless(mpp_mock_enc_picture(i, &pic));
+    fail_unless_equals_int(pic.width, i ? 1920 : 1280);
+    fail_unless_equals_int(pic.height, i ? 1080 : 720);
+    fail_unless_equals_int(avc ? pic.h264_level : pic.h265_level,
+                           avc ? (i ? 42 : 40) : (i ? 123 : 120));
+    fail_unless_equals_int(pic.bitrate, pic.width * pic.height / 8 * 60);
+    assert_src_caps_string(h, "level", i ? (avc ? "4.2" : "4.1") : "4");
+    fail_unless_equals_int(take_caps_events(h), 1);
+  }
+  gst_harness_teardown(h);
+  mpp_mock_rga_set_enabled(FALSE);
+}
+
+GST_START_TEST(test_first_resized_picture_has_new_level) {
+  check_first_resized_picture("mpph264enc", TRUE);
+  check_first_resized_picture("mpph265enc", FALSE);
 }
 GST_END_TEST
 
@@ -2177,6 +2214,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_h264_baseline_matches_constrained_peer);
   tcase_add_test(tc, test_h264_default_level_matrix);
   tcase_add_test(tc, test_h264_auto_level_only_rises_until_new_format);
+  tcase_add_test(tc, test_first_resized_picture_has_new_level);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_frame_rate);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_bitrate);
   tcase_add_test(tc, test_h264_level_is_kept_when_the_stream_conforms);
