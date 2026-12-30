@@ -21,6 +21,31 @@ static drmModePropertyBlobRes formats_blob;
 #define drmModeFreeProperty(ptr) ((void) (ptr))
 #define drmModeFreePropertyBlob(ptr) ((void) (ptr))
 
+#include "../gst/rkximage/gstkmsallocator.h"
+
+static GstVideoRectangle destination;
+
+#define gst_kms_memory_get_fb_id(mem) 1
+#define XSetForeground(d, gc, color) ((void) (d), (void) (color))
+#define XFillRectangle(d, win, gc, x, y, w, h) ((void) (win))
+#define XGetWindowAttributes(d, win, attr) \
+    ((void) (d), *(attr) = (XWindowAttributes) { .width = 2048, .height = 1200 })
+#define XTranslateCoordinates(d, win, root, x, y, dx, dy, child) \
+    (*(dx) = 8, *(dy) = 12, *(child) = None)
+#define drmModeSetPlane(fd, plane, crtc, fb, flags, x, y, w, h, sx, sy, sw, sh) \
+    record_plane (x, y, w, h, sx, sy, sw, sh)
+
+static int
+record_plane (int x, int y, int w, int h, guint sx, guint sy, guint sw, guint sh)
+{
+  g_assert_cmpuint (sx, ==, 4 << 16);
+  g_assert_cmpuint (sy, ==, 6 << 16);
+  g_assert_cmpuint (sw, ==, 600 << 16);
+  g_assert_cmpuint (sh, ==, 450 << 16);
+  destination = (GstVideoRectangle) { x, y, w, h };
+  return 0;
+}
+
 #include "../gst/rkximage/ximagesink.c"
 
 static void
@@ -74,10 +99,55 @@ test_modifier_mask (void)
   formats_blob.data = NULL;
 }
 
+static void
+test_aspect_ratio (void)
+{
+  GstRkXImageSink *sink = g_object_new (GST_TYPE_X_IMAGE_SINK, NULL);
+  GstXWindow window = { .width = 2048, .height = 1200 };
+  GstXContext context = { 0 };
+  GstVideoCropMeta *crop;
+
+  sink->xwindow = &window;
+  sink->xcontext = &context;
+  sink->hdisplay = 2048;
+  sink->vdisplay = 1200;
+  sink->mm_width = 512;
+  sink->mm_height = 300;
+  sink->render_rect = (GstVideoRectangle) { 40, 20, 1920, 1080 };
+  gst_video_info_set_format (&sink->vinfo, GST_VIDEO_FORMAT_NV12, 640, 480);
+  sink->last_buffer = gst_buffer_new_allocate (NULL, 1, NULL);
+  crop = gst_buffer_add_video_crop_meta (sink->last_buffer);
+  crop->x = 4;
+  crop->y = 6;
+  crop->width = 600;
+  crop->height = 450;
+
+  /* Default: center 4:3 within the render rectangle at window offset (8,12). */
+  g_assert_true (gst_x_image_sink_ximage_put (sink, NULL));
+  g_assert_cmpint (destination.w, ==, 1440);
+  g_assert_cmpint (destination.h, ==, 1080);
+  g_assert_cmpint (destination.x, ==, 288);
+  g_assert_cmpint (destination.y, ==, 32);
+
+  g_object_set (sink, "force-aspect-ratio", FALSE, NULL);
+  g_assert_true (gst_x_image_sink_ximage_put (sink, NULL));
+  g_assert_cmpint (destination.w, ==, 1920);
+  g_assert_cmpint (destination.h, ==, 1080);
+  g_assert_cmpint (destination.x, ==, 48);
+  g_assert_cmpint (destination.y, ==, 32);
+
+  sink->xwindow = NULL;
+  sink->xcontext = NULL;
+  gst_object_unref (sink);
+}
+
 int
 main (int argc, char **argv)
 {
+  g_setenv ("KMSSINK_DISABLE_VSYNC", "1", TRUE);
+  gst_init (&argc, &argv);
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/rkximage/mask", test_modifier_mask);
+  g_test_add_func ("/rkximage/aspect", test_aspect_ratio);
   return g_test_run ();
 }

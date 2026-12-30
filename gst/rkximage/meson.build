@@ -26,3 +26,4 @@ rkximage_test = executable('rkximage-test',
   dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, x11_dep, drm_dep],
 )
 test('rkximage modifier mask', rkximage_test, args : ['-p', '/rkximage/mask'])
+test('rkximage aspect ratio', rkximage_test, args : ['-p', '/rkximage/aspect'])
