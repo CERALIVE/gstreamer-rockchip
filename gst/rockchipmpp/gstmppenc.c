@@ -2136,10 +2136,22 @@ gst_mpp_enc_convert (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
 
   strides_changed = src_hstride != GST_MPP_VIDEO_INFO_HSTRIDE (&self->info) ||
       src_vstride != GST_MPP_VIDEO_INFO_VSTRIDE (&self->info);
-  gst_mpp_enc_apply_strides (encoder, src_hstride, src_vstride);
   if (strides_changed) {
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg))
+    /* Queued pictures borrow the shared frame template at submission. */
+    if (!gst_mpp_enc_drain_resolution_boundary (encoder) || self->cfg_error ||
+        !gst_mpp_enc_cfg_set_s32 (self, "prep:hor_stride", src_hstride) ||
+        !gst_mpp_enc_cfg_set_s32 (self, "prep:ver_stride", src_vstride))
       goto err;
+    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg)) {
+      gst_mpp_enc_cfg_set_s32 (self, "prep:hor_stride",
+          GST_MPP_VIDEO_INFO_HSTRIDE (&self->info));
+      gst_mpp_enc_cfg_set_s32 (self, "prep:ver_stride",
+          GST_MPP_VIDEO_INFO_VSTRIDE (&self->info));
+      goto err;
+    }
+    self->info = dst_info;
+    mpp_frame_set_hor_stride (self->mpp_frame, src_hstride);
+    mpp_frame_set_ver_stride (self->mpp_frame, src_vstride);
     gst_mpp_enc_update_latency (encoder, GST_VIDEO_INFO_FPS_N (&self->info),
         GST_VIDEO_INFO_FPS_D (&self->info));
   }

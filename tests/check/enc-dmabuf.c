@@ -4,6 +4,8 @@
 #include <gst/check/gstharness.h>
 #include <gst/video/video.h>
 #include <sys/mman.h>
+#include "../mock_mpp.h"
+#include "enc-test-common.h"
 #include <unistd.h>
 #include "../../gst/rockchipmpp/gstmppenc.h"
 
@@ -175,6 +177,58 @@ GST_START_TEST(test_h265_contended_eos_preserves_dmabuf_output) {
 }
 GST_END_TEST
 
+extern void mpp_mock_enc_reject_input(void);
+extern void mpp_mock_enc_accept_input(void);
+extern unsigned mpp_mock_enc_put_rejections(void);
+
+static GstBuffer *stride_buffer(guint pitch, guint index) {
+  gint stride[GST_VIDEO_MAX_PLANES] = {pitch, pitch};
+  gsize offset[GST_VIDEO_MAX_PLANES] = {0, pitch * 240};
+  gsize size = pitch * 240 * 3 / 2;
+  int fd = memfd_create("enc-stride", MFD_CLOEXEC);
+  fail_unless(fd >= 0);
+  fail_unless_equals_int(ftruncate(fd, size), 0);
+  GstAllocator *allocator = gst_dmabuf_allocator_new();
+  GstMemory *memory = gst_dmabuf_allocator_alloc(allocator, fd, size);
+  gst_object_unref(allocator);
+  fail_unless(memory);
+  GST_MINI_OBJECT_FLAG_SET(memory, GST_MEMORY_FLAG_NOT_MAPPABLE);
+  GstBuffer *buffer = gst_buffer_new();
+  gst_buffer_append_memory(buffer, memory);
+  gst_buffer_add_video_meta_full(buffer, GST_VIDEO_FRAME_FLAG_NONE,
+      GST_VIDEO_FORMAT_NV12, 320, 240, 2, offset, stride);
+  GST_BUFFER_PTS(buffer) = index * (GST_SECOND / 30);
+  GST_BUFFER_DURATION(buffer) = GST_SECOND / 30;
+  return buffer;
+}
+
+GST_START_TEST(test_stride_switch_drains_queued_imports) {
+  mpp_mock_reset();
+  mpp_mock_enc_reject_input();
+  GstHarness *h = enc_test_harness("mpph264enc",
+      "video/x-raw(memory:DMABuf),format=NV12,width=320,height=240,framerate=30/1");
+  for (guint i = 0; i < 3; i++)
+    fail_unless_equals_int(gst_harness_push(h, stride_buffer(320, i)), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_put_rejections, 1));
+  /* As for runtime resolution, keep the old pictures queued until the next
+   * handle_frame owns the stream lock and starts the task again. */
+  fail_unless(gst_pad_stop_task(GST_VIDEO_ENCODER_SRC_PAD(h->element)));
+  mpp_mock_enc_accept_input();
+  fail_unless_equals_int(gst_harness_push(h, stride_buffer(352, 3)), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 4));
+  for (guint i = 0; i < 4; i++) {
+    MockEncPicture pic;
+    fail_unless(mpp_mock_enc_picture(i, &pic));
+    fail_unless_equals_int(pic.frame_hor_stride, i < 3 ? 320 : 352);
+    fail_unless_equals_int(pic.hor_stride, i < 3 ? 320 : 352);
+    fail_unless_equals_int(pic.frame_ver_stride, 240);
+    fail_unless_equals_int(pic.ver_stride, 240);
+  }
+  fail_unless_equals_int(mpp_mock_buffer_import_calls(), 4);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_dmabuf_suite(void) {
   Suite *suite = suite_create("enc-dmabuf");
   TCase *test_case = tcase_create("composition-boundary");
@@ -184,6 +238,7 @@ static Suite *enc_dmabuf_suite(void) {
   tcase_add_test(test_case, test_plain_caps_keep_existing_dmabuf_import);
   tcase_add_test(test_case, test_h264_contended_eos_preserves_dmabuf_output);
   tcase_add_test(test_case, test_h265_contended_eos_preserves_dmabuf_output);
+  tcase_add_test(test_case, test_stride_switch_drains_queued_imports);
   suite_add_tcase(suite, test_case);
   return suite;
 }

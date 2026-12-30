@@ -1,5 +1,11 @@
 # Encoder runtime contract
 
+## Stride changes [EXISTS, host regression]
+
+An imported picture with a new stride drains queued and submitted pictures
+before updating MPP. The validated layout becomes the submission template only
+after MPP accepts it. `enc-dmabuf` checks both strides on each submission.
+
 ## Refused encoder settings [EXISTS, host regression]
 
 A refused property update finishes the picture without output and returns
