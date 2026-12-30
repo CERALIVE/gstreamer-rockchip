@@ -1,5 +1,10 @@
 # Encoder runtime contract
 
+## Final stop [EXISTS, host regression]
+
+Final reset closes input until the next successful start. Late caps and flush
+completion cannot reopen the output task while the pads are still active.
+
 ## Stride changes [EXISTS, host regression]
 
 An imported picture with a new stride drains queued and submitted pictures

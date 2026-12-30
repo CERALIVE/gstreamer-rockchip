@@ -61,6 +61,7 @@ struct _GstMppEnc
 
   /* drop frames when flushing but not draining */
   gboolean draining;
+  gboolean stopping;
 
   /* frame system numbers that are ready for sending to MPP */
   GList *frames;

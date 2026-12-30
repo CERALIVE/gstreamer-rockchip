@@ -1467,6 +1467,11 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
 
   GST_DEBUG_OBJECT (self, "resetting");
 
+  if (final)
+    self->stopping = TRUE;
+  else if (self->stopping)
+    return drain ? GST_FLOW_FLUSHING : GST_FLOW_OK;
+
   /* MPP cannot reset without draining. Publish that policy under the stream
    * lock before GST_MPP_ENC_LOCK drops it: otherwise the output task can see
    * flushing without draining and discard an EOS packet in that window. */
@@ -1478,9 +1483,14 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
   GST_MPP_ENC_BROADCAST (encoder);
   GST_MPP_ENC_LOCK (encoder);
 
+  if (!final && self->stopping) {
+    GST_MPP_ENC_UNLOCK (encoder);
+    return drain ? GST_FLOW_FLUSHING : GST_FLOW_OK;
+  }
   gst_mpp_enc_stop_task (encoder, self->draining);
 
-  g_atomic_int_set (&self->flushing, final);
+  /* A final reset may have begun while stop_task dropped the stream lock. */
+  g_atomic_int_set (&self->flushing, self->stopping);
   self->draining = FALSE;
 
   self->task_ret = GST_FLOW_OK;
@@ -1560,6 +1570,7 @@ gst_mpp_enc_start (GstVideoEncoder * encoder)
   GST_MPP_ENC_PROP_LOCK (encoder);
   self->input_state = NULL;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
+  self->stopping = FALSE;
   g_atomic_int_set (&self->flushing, FALSE);
   GST_MPP_ENC_SET_PENDING (encoder, 0);
   self->frames = NULL;
@@ -1689,6 +1700,9 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   gboolean had_old_state;
   gboolean has_colorimetry;
 
+  if (self->stopping)
+    return FALSE;
+
   GST_DEBUG_OBJECT (self, "setting format: %" GST_PTR_FORMAT, state->caps);
 
   GST_MPP_ENC_PROP_LOCK (encoder);
@@ -1701,7 +1715,8 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   GST_MPP_ENC_PROP_UNLOCK (encoder);
 
   if (old_state) {
-    if (gst_mpp_enc_reset (encoder, TRUE, FALSE) != GST_FLOW_OK)
+    if (gst_mpp_enc_reset (encoder, TRUE, FALSE) != GST_FLOW_OK
+        || self->stopping)
       return FALSE;
 
     GST_MPP_ENC_PROP_LOCK (encoder);

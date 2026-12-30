@@ -277,6 +277,60 @@ GST_START_TEST(test_invalid_level_stays_refused) {
 }
 GST_END_TEST
 
+static GstHarness *late_peer;
+static gboolean late_caps;
+
+static GstStateChangeReturn deliver_late_event(GstElement *element,
+                                               GstStateChange transition) {
+  if (element == late_peer->element && transition == GST_STATE_CHANGE_PAUSED_TO_READY) {
+    GstMppEnc *enc = (GstMppEnc *)element;
+    fail_unless(g_atomic_int_get(&enc->flushing));
+    guint configs = mpp_mock_control_count(MPP_ENC_SET_CFG);
+    if (late_caps) {
+      GstCaps *caps = gst_caps_from_string(INPUT_CAPS ",colorimetry=bt709");
+      gst_harness_push_event(late_peer, gst_event_new_caps(caps));
+      gst_caps_unref(caps);
+    } else {
+      fail_unless(gst_harness_push_event(late_peer, gst_event_new_flush_start()));
+      fail_unless(gst_harness_push_event(late_peer, gst_event_new_flush_stop(TRUE)));
+      GstSegment segment;
+      gst_segment_init(&segment, GST_FORMAT_TIME);
+      fail_unless(gst_harness_push_event(late_peer, gst_event_new_segment(&segment)));
+    }
+    GstFlowReturn flow = enc_test_push(late_peer, 1, 30);
+    fail_if(gst_pad_get_task_state(GST_VIDEO_ENCODER_SRC_PAD(element)) == GST_TASK_STARTED);
+    fail_unless(g_atomic_int_get(&enc->flushing));
+    fail_unless(flow == GST_FLOW_FLUSHING || flow == GST_FLOW_NOT_NEGOTIATED);
+    fail_unless_equals_int(mpp_mock_control_count(MPP_ENC_SET_CFG), configs);
+  }
+  return race.change_state(element, transition);
+}
+
+static void late_event(gboolean caps) {
+  mpp_mock_reset();
+  late_caps = caps;
+  late_peer = enc_test_harness("mpph264enc", INPUT_CAPS);
+  fail_unless_equals_int(enc_test_push(late_peer, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  GstElementClass *base = g_type_class_ref(GST_TYPE_VIDEO_ENCODER);
+  race.change_state = base->change_state;
+  base->change_state = deliver_late_event;
+  gint64 start = g_get_monotonic_time();
+  fail_unless_equals_int(gst_element_set_state(late_peer->element, GST_STATE_READY),
+                         GST_STATE_CHANGE_SUCCESS);
+  fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+  base->change_state = race.change_state;
+  g_type_class_unref(base);
+  gst_harness_play(late_peer);
+  gst_harness_set_src_caps_str(late_peer, INPUT_CAPS);
+  fail_unless_equals_int(enc_test_push(late_peer, 2, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  gst_harness_teardown(late_peer);
+}
+
+GST_START_TEST(test_late_caps_cannot_restart) { late_event(TRUE); } GST_END_TEST
+GST_START_TEST(test_late_flush_cannot_restart) { late_event(FALSE); } GST_END_TEST
+
 static Suite *enc_teardown_suite(void) {
   Suite *suite = suite_create("enc-teardown");
   TCase *tc = tcase_create("late-input");
@@ -289,6 +343,8 @@ static Suite *enc_teardown_suite(void) {
   tcase_add_test(tc, test_stop_never_pushes_converted_input);
   tcase_add_test(tc, test_refused_settings_keep_packet_times);
   tcase_add_test(tc, test_invalid_level_stays_refused);
+  tcase_add_test(tc, test_late_caps_cannot_restart);
+  tcase_add_test(tc, test_late_flush_cannot_restart);
   suite_add_tcase(suite, tc);
   return suite;
 }
