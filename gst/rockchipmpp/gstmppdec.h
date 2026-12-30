@@ -74,6 +74,11 @@ struct _GstMppDec
   /* generation bumped before a non-draining reset wakes blocked MPP calls */
   gint reset_generation;
 
+  /* Shared by EOS submission and completion under the decoder mutex. */
+  gint drain_generation;
+  gint drain_output_generation;
+  gint64 drain_since;
+
   /* Odd while processing output, even while polling MPP. */
   gint output_generation;
 
@@ -127,8 +132,7 @@ GType gst_mpp_dec_get_type (void);
 
 #define GST_FLOW_TIMEOUT GST_FLOW_CUSTOM_ERROR_1
 
-gboolean gst_mpp_dec_stalled (GstMppDec * self, gint * previous,
-    gint64 * since);
+gboolean gst_mpp_dec_drain_stalled (GstMppDec * self);
 
 #define MPP_DEC_OUT_FORMATS_BASE "NV12, NV16"
 

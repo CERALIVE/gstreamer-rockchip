@@ -234,7 +234,7 @@ gst_mpp_dec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
   return GST_VIDEO_DECODER_CLASS (parent_class)->sink_event (decoder, event);
 }
 
-gboolean
+static gboolean
 gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
 {
   gint64 now = g_get_monotonic_time ();
@@ -248,19 +248,26 @@ gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
   return now - *since >= 2 * G_USEC_PER_SEC;
 }
 
+gboolean
+gst_mpp_dec_drain_stalled (GstMppDec * self)
+{
+  /* Accepting the EOS packet is not progress on the output side. */
+  return gst_mpp_dec_stalled (self, &self->drain_output_generation,
+      &self->drain_since);
+}
+
 static GstFlowReturn
 gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstFlowReturn shutdown_result = GST_FLOW_OK;
   GstMppDec *self = GST_MPP_DEC (decoder);
-  gint generation = g_atomic_int_get (&self->reset_generation);
-  gint previous = 0;
-  gint64 since = 0;
 
   if (!GST_MPP_DEC_TASK_STARTED (decoder))
     return shutdown_result;
 
+  self->drain_generation = g_atomic_int_get (&self->reset_generation);
+  self->drain_since = 0;
   GST_DEBUG_OBJECT (decoder, "stopping decoding thread");
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
@@ -270,11 +277,12 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
     if (task) {
       GST_OBJECT_LOCK (task);
       while (GST_TASK_STATE (task) == GST_TASK_STARTED) {
-        if (generation != g_atomic_int_get (&self->reset_generation)) {
+        if (self->drain_generation !=
+            g_atomic_int_get (&self->reset_generation)) {
           shutdown_result = GST_FLOW_FLUSHING;
           break;
         }
-        if (gst_mpp_dec_stalled (self, &previous, &since)) {
+        if (gst_mpp_dec_drain_stalled (self)) {
           GST_WARNING_OBJECT (self, "decoder drain stalled for two seconds");
           shutdown_result = GST_FLOW_ERROR;
           break;

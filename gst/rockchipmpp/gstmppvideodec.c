@@ -292,9 +292,7 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   MppPacket mpkt;
   MPP_RET ret;
-  gint generation = g_atomic_int_get (&mppdec->reset_generation);
-  gint previous = 0;
-  gint64 since = 0;
+  gint generation = mppdec->drain_generation;
 
   /* It's safe to stop decoding immediately */
   if (!drain)
@@ -303,7 +301,7 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   mpp_packet_init (&mpkt, NULL, 0);
   mpp_packet_set_eos (mpkt);
 
-  while (!gst_mpp_dec_stalled (mppdec, &previous, &since)) {
+  while (!gst_mpp_dec_drain_stalled (mppdec)) {
     if (generation != g_atomic_int_get (&mppdec->reset_generation)) {
       *shutdown_result = GST_FLOW_FLUSHING;
       mpp_packet_deinit (&mpkt);

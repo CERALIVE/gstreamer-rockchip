@@ -2107,6 +2107,46 @@ check_push_pause (gboolean drain)
   stop_decoder (h);
 }
 
+static gboolean (*video_shutdown) (GstVideoDecoder *, gboolean, GstFlowReturn *);
+
+static gboolean
+flush_before_shutdown (GstVideoDecoder * decoder, gboolean drain,
+    GstFlowReturn * result)
+{
+  g_assert_true (drain);
+  g_assert_true (gst_pad_send_event (decoder->sinkpad, gst_event_new_flush_start ()));
+  return video_shutdown (decoder, drain, result);
+}
+
+static void
+check_flush_at_shutdown_handoff (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstMppDecClass *klass = (GstMppDecClass *) G_OBJECT_GET_CLASS (h->element);
+  GstFlowReturn result;
+  gint64 start;
+  guint calls;
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  calls = mpp_mock_dec_put_calls ();
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  /* Inject a real flush after stop_task drops the stream lock but before
+   * the subclass can attempt its first EOS submission. */
+  video_shutdown = klass->shutdown;
+  klass->shutdown = flush_before_shutdown;
+  start = g_get_monotonic_time ();
+  result = finish_decoder (h);
+  klass->shutdown = video_shutdown;
+  g_print ("flush at shutdown handoff: %s in %" G_GINT64_FORMAT " us\n",
+      gst_flow_get_name (result), g_get_monotonic_time () - start);
+  g_assert_cmpint (result, ==, GST_FLOW_FLUSHING);
+  g_assert_cmpint (g_get_monotonic_time () - start, <, G_USEC_PER_SEC);
+  g_assert_cmpuint (mpp_mock_dec_put_calls (), ==, calls);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  stop_decoder (h);
+}
+
 static void
 check_drain_wait (gboolean cancel)
 {
@@ -2384,6 +2424,34 @@ change_format_thread (gpointer data)
 }
 
 static void
+check_combined_drain_deadline (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+  gint64 start, elapsed;
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  mpp_mock_dec_swallow_eos (TRUE);
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  start = g_get_monotonic_time ();
+  thread = g_thread_new ("combined-drain", finish_decoder_thread, &call);
+  wait_for_put (1);
+  g_assert_false (completed (&call, 1500 * 1000));
+  mpp_mock_dec_set_put_result (0, MPP_OK);
+  g_assert_true (completed (&call, 3 * G_USEC_PER_SEC));
+  elapsed = g_get_monotonic_time () - start;
+  g_thread_join (thread);
+  g_print ("combined drain: %" G_GINT64_FORMAT " us\n", elapsed);
+  g_assert_cmpuint (mpp_mock_dec_accepted_eos (), ==, 1);
+  g_assert_cmpint (call.result, ==, GST_FLOW_ERROR);
+  g_assert_cmpint (elapsed, >=, 2 * G_USEC_PER_SEC);
+  g_assert_cmpint (elapsed, <, 3 * G_USEC_PER_SEC);
+  stop_decoder (h);
+}
+
+static void
 check_slow_format_drain (void)
 {
   GstHarness *h = start_decoder (FALSE);
@@ -2467,6 +2535,7 @@ main (int argc, char **argv)
   }
 
   if (argc == 2 && !strcmp (argv[1], "waits")) {
+    check_flush_at_shutdown_handoff ();
     check_drain_wait (FALSE);
     check_drain_wait (TRUE);
     check_push_pause (TRUE);
@@ -2510,6 +2579,7 @@ main (int argc, char **argv)
   check_failed_format_drain (FALSE);
   check_failed_format_drain (TRUE);
   check_slow_format_drain ();
+  check_combined_drain_deadline ();
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();
