@@ -78,6 +78,8 @@ G_BEGIN_DECLS;
 #define GST_MPP_ALIGNMENT 16
 #define GST_MPP_ALIGN(v) GST_ROUND_UP_N (v, GST_MPP_ALIGNMENT)
 
+void gst_mpp_init_debug_category (void);
+
 #ifdef HAVE_RGA
 #define GST_RGA_FORMATS \
     "NV12, NV21, I420, YV12, NV16, NV61, " \
