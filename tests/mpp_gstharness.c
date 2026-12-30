@@ -1902,6 +1902,37 @@ static guint take_caps_events(GstHarness *h) {
   return count;
 }
 
+static void check_auto_axis(int width, int height, int level, const char *label) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "profile", "baseline");
+  gst_util_set_object_arg(G_OBJECT(h->element), "level", "auto");
+  g_object_set(h->element, "bitrate", 1500000, NULL);
+  gchar *caps = g_strdup_printf(
+      "video/x-raw,format=NV12,width=%d,height=%d,framerate=30/1", width, height);
+  gst_harness_set_src_caps_str(h, caps);
+  g_free(caps);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), level);
+  assert_src_caps_string(h, "level", label);
+  gst_harness_teardown(h);
+}
+
+/* Level 3 allows 113 macroblocks per axis. Two extra pixels require 114. */
+GST_START_TEST(test_h264_auto_level_checks_coded_width) {
+  check_auto_axis(1920, 128, 31, "3.1");
+  check_auto_axis(1808, 128, 30, "3");
+  check_auto_axis(1810, 128, 31, "3.1");
+}
+GST_END_TEST
+
+GST_START_TEST(test_h264_auto_level_checks_coded_height) {
+  check_auto_axis(128, 1920, 31, "3.1");
+  check_auto_axis(128, 1808, 30, "3");
+  check_auto_axis(128, 1810, 31, "3.1");
+}
+GST_END_TEST
+
 GST_START_TEST(test_h264_auto_level_only_rises_until_new_format) {
   mpp_mock_reset();
   GstHarness *h = gst_harness_new("mpph264enc");
@@ -2214,6 +2245,8 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_h264_baseline_matches_constrained_peer);
   tcase_add_test(tc, test_h264_default_level_matrix);
   tcase_add_test(tc, test_h264_auto_level_only_rises_until_new_format);
+  tcase_add_test(tc, test_h264_auto_level_checks_coded_width);
+  tcase_add_test(tc, test_h264_auto_level_checks_coded_height);
   tcase_add_test(tc, test_first_resized_picture_has_new_level);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_frame_rate);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_bitrate);

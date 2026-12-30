@@ -184,9 +184,8 @@ gst_mpp_h264_enc_level_get_type (void)
 /*
  * H.264 level limits, Table A-1 of ITU-T H.264. Identical values to MPP's own
  * `level_infos[]` (mpp/codec/enc/h264/h264e_sps.c at the pinned 1.5.0-1), which
- * is deliberate: MPP consults only max_mbs there, so this table extends the
- * same numbers to the two axes it leaves unchecked while agreeing with it
- * exactly on the one it does check.
+ * is deliberate: MPP checks frame area alone. We also check each coded
+ * dimension, macroblock rate and bitrate.
  *
  * max_br is in units of cpbBrVclFactor bits/s -- 1000 for Baseline/Main, 1250
  * for High (Table A-1's "cpbBrVclFactor" column) -- not bits/s.
@@ -246,7 +245,7 @@ gst_mpp_h264_enc_cpb_br_vcl_factor (GstMppH264Profile profile)
 }
 
 /*
- * The lowest level index whose frame size, macroblock rate AND bitrate limits
+ * The lowest level index whose geometry, macroblock rate and bitrate limits
  * all admit this configuration. 1b is skipped as a target exactly as MPP skips
  * it, and an unreachable configuration saturates at the top level rather than
  * wrapping to a small one.
@@ -256,19 +255,10 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
     const GstMppEncRateInfo * rate, gboolean * conforming)
 {
   guint factor = gst_mpp_h264_enc_cpb_br_vcl_factor (profile);
-  guint64 mbs;
-  guint64 mb_ticks;
+  guint64 width = GST_ROUND_UP_16 ((guint64) rate->width) / 16;
+  guint64 height = GST_ROUND_UP_16 ((guint64) rate->height) / 16;
+  guint64 mbs = width * height;
   guint i;
-
-  mbs = (guint64) GST_ROUND_UP_16 (rate->width) *
-      GST_ROUND_UP_16 (rate->height) / 256;
-
-  /* The macroblock rate is compared by cross-multiplication rather than by
-   * evaluating mbs * fps_n / fps_d: the quotient is not an integer in general,
-   * and rounding it either way loses violations that sit inside one frame per
-   * second. Both denominators are positive, so the comparison is exact and the
-   * products stay well inside guint64 for any geometry GstVideoInfo accepts. */
-  mb_ticks = mbs * (guint64) rate->fps_n;
 
   *conforming = TRUE;
 
@@ -277,9 +267,13 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
 
     if (limits->level == GST_MPP_H264_LEVEL_1B)
       continue;
-    if (mbs > (guint64) limits->max_mbs)
+    /* Annex A limits each coded axis to sqrt(8 * MaxFS) macroblocks. */
+    if (mbs > (guint64) limits->max_mbs ||
+        width * width > 8 * (guint64) limits->max_mbs ||
+        height * height > 8 * (guint64) limits->max_mbs)
       continue;
-    if (mb_ticks > (guint64) limits->max_mbps * (guint64) rate->fps_d)
+    /* Bound the area before cross-multiplying the exact fractional rate. */
+    if (mbs * rate->fps_n > (guint64) limits->max_mbps * rate->fps_d)
       continue;
     if (rate->bitrate
         && (guint64) rate->bitrate > (guint64) limits->max_br * factor)
@@ -298,8 +292,7 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
  * MPP raises an under-declared level for frame size alone (h264e_sps.c only
  * tests max_MBs), so a 1080p60 stream declared at level 4 keeps emitting an SPS
  * that claims level 4 while exceeding its macroblock rate by 2x. Raising here
- * is what MPP already does on the one axis it checks, extended to the two it
- * does not.
+ * extends MPP's area check to coded dimensions, rate and bitrate.
  *
  * Raising rather than rejecting is deliberate and load-bearing where a higher
  * conforming level EXISTS: `level` defaults to 4 and cerastream never sets it,
