@@ -112,6 +112,7 @@ struct _GstMppEnc
   /* Content-adaptive tuning. */
   gint scene_mode;              /* 0=default, 1=ipc, 2=ipc-ptz */
   guint anti_flicker;           /* temporal anti-flicker strength [0, 3], 0 = off */
+  const gchar *anti_flicker_key;
 
   gboolean zero_copy_pkt;
 

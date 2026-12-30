@@ -1091,6 +1091,8 @@ produce a false green. Detailed native output is retained by Meson in
 O1-B1 asserted two invalid keys. Verification against the pinned MPP *before* editing
 refuted the second, so it was not applied. Recorded here rather than dropped silently.
 
+1.15 keeps `tune:anti_flicker_str` first and uses `tune:atf_str` only if MPP refuses the old name, once per encoder (adapted from irlserver `02f88294`).
+
 1. **Provenance SHA** — no commit; the claim was refused. Evidence gathered from
    `librockchip-mpp1_1.5.0-1_arm64.deb`
    (SHA-256 `fe839d41010def25b2c096581815fd26214680bf9720fc47ff2c7afe501f6bcd`) and the

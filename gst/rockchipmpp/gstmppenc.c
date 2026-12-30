@@ -1182,8 +1182,18 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
    * part of the pinned MPP's config surface, and gst_mpp_enc_cfg_set_* now
    * reports a build that disagrees rather than letting the write vanish. */
   gst_mpp_enc_cfg_set_s32 (self, "tune:scene_mode", properties.scene_mode);
-  gst_mpp_enc_cfg_set_s32 (self, "tune:anti_flicker_str",
-      properties.anti_flicker);
+  /* Before MPP 1.1.0 only the old name works, even when both are accepted. */
+  if (self->anti_flicker_key) {
+    gst_mpp_enc_cfg_set_s32 (self, self->anti_flicker_key,
+        properties.anti_flicker);
+  } else if (mpp_enc_cfg_set_s32 (self->mpp_cfg, "tune:anti_flicker_str",
+          properties.anti_flicker) == MPP_OK) {
+    self->anti_flicker_key = "tune:anti_flicker_str";
+  } else {
+    self->anti_flicker_key = "tune:atf_str";
+    gst_mpp_enc_cfg_set_s32 (self, self->anti_flicker_key,
+        properties.anti_flicker);
+  }
 
   if (self->cfg_error) {
     GST_ERROR_OBJECT (self, "refusing to apply a config MPP partly rejected");

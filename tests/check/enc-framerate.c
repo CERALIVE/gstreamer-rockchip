@@ -62,11 +62,51 @@ GST_START_TEST(test_fps_out_overrides_only_the_output_rate) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_anti_flicker_fallback_is_cached_per_encoder) {
+  for (guint instance = 0; instance < 2; instance++) {
+    mpp_mock_reset();
+    mpp_mock_enc_cfg_reject_key("tune:anti_flicker_str");
+    GstHarness *h = gst_harness_new("mpph264enc");
+    fail_unless(h != NULL);
+    g_object_set(h->element, "anti-flicker", 3, "bitrate", 10000000u,
+                 "rc-mode", 1, "zero-copy-pkt", FALSE, NULL);
+    gst_harness_set_src_caps_str(h, RAW_CAPS "60000/1001");
+    gst_harness_set_drop_buffers(h, TRUE);
+    gst_harness_play(h);
+    for (guint i = 0; i <= 10; i++) {
+      if (i == 10)
+        g_object_set(h->element, "anti-flicker", 0, NULL);
+      push_picture(h, i, 10000000 + i * 1000000);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("tune:atf_str"),
+                             i == 10 ? 0 : 3);
+      fail_unless_equals_int(
+          mpp_mock_enc_rejected_writes("tune:anti_flicker_str"), 1);
+    }
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
+GST_START_TEST(test_refusing_both_anti_flicker_names_blocks_start) {
+  mpp_mock_reset();
+  mpp_mock_enc_cfg_reject_key("tune:anti_flicker_str");
+  mpp_mock_enc_cfg_reject_key("tune:atf_str");
+  GstHarness *h = enc_test_harness("mpph264enc", RAW_CAPS "30/1");
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_NOT_NEGOTIATED);
+  fail_unless_equals_int(mpp_mock_enc_rejected_writes("tune:anti_flicker_str"), 1);
+  fail_unless_equals_int(mpp_mock_enc_rejected_writes("tune:atf_str"), 1);
+  fail_unless_equals_int(mpp_mock_control_count(MPP_ENC_SET_CFG), 0);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_framerate_suite(void) {
   Suite *suite = suite_create("enc-framerate");
   TCase *tc = tcase_create("rate-control");
   tcase_add_test(tc, test_mpp_rates_preserve_caps_across_live_bitrate_changes);
   tcase_add_test(tc, test_fps_out_overrides_only_the_output_rate);
+  tcase_add_test(tc, test_anti_flicker_fallback_is_cached_per_encoder);
+  tcase_add_test(tc, test_refusing_both_anti_flicker_names_blocks_start);
   suite_add_tcase(suite, tc);
   return suite;
 }
