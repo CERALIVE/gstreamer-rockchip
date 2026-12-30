@@ -45,7 +45,8 @@ run_sanitized_test() {
          index($loop) <= $split
       then error("missing or misplaced rgaconvert stop or loop case")
       else [.[:$split], [.[$split]], .[$split+1:]] end
-    else [.[:24], .[24:]] end |
+    # Keep the slower encoder lifecycle and drain cases in a 20-case tail.
+    else [.[:32], .[32:]] end |
     if add == $names then . else error("incomplete or reordered partition") end
   ' "$key.list") || exit 1
 
