@@ -1672,6 +1672,32 @@ GST_START_TEST(test_h265_level_uses_the_exact_fractional_frame_rate) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_h265_level_counts_coded_samples_and_axis_limits) {
+  static const struct {
+    const char *caps;
+    int level;
+    const char *label;
+  } cases[] = {
+      /* 1920x1082 fits level 4 at 32.1 fps, but 1920x1088 does not. */
+      {"width=1920,height=1082,framerate=321/10", 123, "4.1"},
+      {"width=1922,height=1158,framerate=30/1", 150, "5"},
+      {"width=4608,height=480,framerate=30/1", 150, "5"},
+      {"width=480,height=4608,framerate=30/1", 150, "5"},
+      {"width=2048,height=1086,framerate=30/1", 120, "4"},
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    mpp_mock_reset();
+    gchar *caps = g_strconcat("video/x-raw,format=NV12,", cases[i].caps, NULL);
+    GstHarness *h = start_level_harness("mpph265enc", caps, 8000000);
+    g_free(caps);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("h265:level"), cases[i].level);
+    assert_src_caps_string(h, "level", cases[i].label);
+    assert_src_caps_string(h, "tier", "main");
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
 /* There is nothing to raise to when the stream is outside every level, and
  * clamping to the highest would publish a level the bitstream is known to
  * exceed -- the exact lie this validation exists to remove. Level 6.2 tops out
@@ -2160,6 +2186,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_h265_level_follows_the_tier_bitrate_ceiling);
   tcase_add_test(tc, test_h264_level_uses_the_exact_fractional_frame_rate);
   tcase_add_test(tc, test_h265_level_uses_the_exact_fractional_frame_rate);
+  tcase_add_test(tc, test_h265_level_counts_coded_samples_and_axis_limits);
   tcase_add_test(tc, test_h264_stream_outside_every_level_is_rejected);
   tcase_add_test(tc, test_h265_stream_outside_every_level_is_rejected);
   tcase_add_test(tc, test_level_ignores_bitrate_under_fixed_qp);
