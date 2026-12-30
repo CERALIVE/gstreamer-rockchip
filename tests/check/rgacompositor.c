@@ -1089,6 +1089,115 @@ GST_START_TEST (test_leaving_custom_keeps_sampled_rectangle)
 }
 GST_END_TEST;
 
+/* cerastream shrinks each axis to min(old,new), moves, then grows.
+ * Both first writes are deliberate no-ops when growing in both axes. */
+static const im_rect move_states[] = {
+  {1440, 810, 480, 270},
+  {1440, 810, 480, 270},
+  {1440, 810, 480, 270},
+  {0, 810, 480, 270},
+  {0, 0, 480, 270},
+  {0, 0, 1440, 270},
+  {0, 0, 1440, 810},
+};
+
+static void
+move_step (GstPad * inset, guint step)
+{
+  static const gchar *names[] = {
+    "width", "height", "xpos", "ypos", "width", "height"
+  };
+  const gint values[] = { 480, 270, 0, 0, 1440, 810 };
+
+  g_object_set (inset, names[step], values[step], NULL);
+}
+
+static gpointer
+move_and_reorder (gpointer data)
+{
+  LayoutEdit *edit = data;
+  guint i;
+
+  for (i = 0; i < 6; i++)
+    move_step (edit->inset, i);
+  publish_custom (edit);
+  g_object_set (edit->primary, "zorder", 2u, NULL);
+  return NULL;
+}
+
+static void
+edit_during_render (LayoutEdit * edit)
+{
+  g_thread_join (g_thread_new ("live-move", move_and_reorder, edit));
+}
+
+GST_START_TEST (test_live_move_keeps_geometry_and_blend_order)
+{
+  guint preset;
+
+  for (preset = 0; preset < 2; preset++) {
+    FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .composite_result = IM_STATUS_SUCCESS };
+    TestHarness test = test_harness_new (&fake, TRUE);
+    GstElement *element = test.output->element;
+    LayoutEdit edit = {
+      .element = element,
+      .primary = gst_element_get_static_pad (element, "sink_0"),
+      .inset = gst_element_get_static_pad (element, "sink_1"),
+      .tester = g_thread_self (),
+    };
+    GstBus *bus = gst_bus_new ();
+    guint frame;
+
+    gst_element_set_bus (element, bus);
+    set_rectangle (edit.primary, (im_rect) { 0, 0, 1920, 1080 });
+    set_rectangle (edit.inset, move_states[0]);
+    if (!preset)
+      publish_custom (&edit);
+
+    /* Frames 0..6 sample every stored state, 7 publishes custom. Replay
+     * the entire edit during frame 8, after sampling but before blending. */
+    for (frame = 0; frame <= 9; frame++) {
+      GstMppRgaIm2dRequest *blend = &fake.last_composite.transform;
+      im_rect expected = move_states[MIN (frame, 6)];
+      GstBuffer *output;
+
+      if (frame >= 1 && frame <= 6)
+        move_step (edit.inset, frame - 1);
+      if (frame == 7)
+        publish_custom (&edit);
+      if (frame == 8) {
+        if (preset)
+          g_object_set (element, "layout",
+              GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT, NULL);
+        set_rectangle (edit.inset, move_states[0]);
+        expected = move_states[0];
+        arm_live_edit (&edit, rgacompositor_layout_mutex (element),
+            edit_during_render);
+      }
+      if (preset && (frame < 7 || frame == 8))
+        expected = preset_inset;
+      output = push_pair_and_pull_full (&test, 1920, 1080,
+          frame * GST_SECOND / 30);
+      gst_buffer_unref (output);
+      fail_unless (g_atomic_pointer_get (&live_edit) == NULL);
+      fail_unless (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR) == NULL);
+      fail_unless_equals_int (fake.composite_calls, frame + 1);
+      fail_unless_equals_int (blend->dst_x, expected.x);
+      fail_unless_equals_int (blend->dst_y, expected.y);
+      fail_unless_equals_int (blend->dst_rect_width, expected.width);
+      fail_unless_equals_int (blend->dst_rect_height, expected.height);
+      fail_unless_equals_int (blend->usage & IM_ALPHA_BLEND_MASK,
+          frame == 9 ? IM_ALPHA_BLEND_SRC_OVER : IM_ALPHA_BLEND_DST_OVER);
+    }
+    gst_object_unref (edit.primary);
+    gst_object_unref (edit.inset);
+    test_harness_clear (&test);
+    gst_object_unref (bus);
+  }
+}
+GST_END_TEST;
+
 /* One getter per field, as the compositor used to read. Each drops the lock. */
 static gpointer
 read_in_pieces (gpointer data)
@@ -3152,6 +3261,7 @@ rgacompositor_suite (void)
   tcase_add_test (test_case, test_custom_resize_keeps_sampled_rectangle);
   tcase_add_test (test_case, test_preset_keeps_sampled_layout_until_custom);
   tcase_add_test (test_case, test_leaving_custom_keeps_sampled_rectangle);
+  tcase_add_test (test_case, test_live_move_keeps_geometry_and_blend_order);
   tcase_add_test (test_case, test_live_edit_tears_a_split_read);
   tcase_add_test (test_case, test_invalid_custom_rectangle_still_fails);
   tcase_add_test (test_case,
