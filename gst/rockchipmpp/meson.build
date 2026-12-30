@@ -172,6 +172,17 @@ test('rockchipmpp decoder waits', decoder_seam,
   workdir : meson.project_build_root(),
   is_parallel : false)
 
+test('rockchipmpp decoder JPEG restart', decoder_seam,
+  args : ['jpeg'],
+  depends : [rockchipmpp, mock_mpp],
+  env : [
+    'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+    'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-jpeg.log',
+    'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+  ],
+  workdir : meson.project_build_root(),
+  is_parallel : false)
+
 test('rockchipmpp decoder rejected RFBC', decoder_seam,
   args : ['rfbc'],
   depends : [rockchipmpp, mock_mpp],

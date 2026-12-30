@@ -2458,6 +2458,83 @@ wait_for_decoder_pause (GstHarness * h)
   g_assert_cmpint (gst_pad_get_task_state (src), ==, GST_TASK_PAUSED);
 }
 
+static GstHarness *
+start_jpeg (gboolean yuv422, gint width)
+{
+  GstHarness *h;
+
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  mpp_mock_dec_set_frame_format (yuv422 ? MPP_FMT_YUV422SP : MPP_FMT_YUV420SP);
+  h = gst_harness_new ("mppjpegdec");
+  g_object_set (h->element, "width", width, NULL);
+  gst_harness_set_src_caps_str (h, yuv422 ? JPEG_CAPS ",format=Y42B" :
+      JPEG_CAPS ",format=I420");
+  return h;
+}
+
+static void
+check_jpeg_late_output (void)
+{
+  GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
+  GstSegment segment;
+  GstBuffer *out;
+
+  mpp_mock_dec_set_output_paused (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_start ()));
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 0);
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+  mpp_mock_dec_set_output_paused (FALSE);
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 2);
+  g_assert_cmpuint (mpp_mock_dec_accounted_outputs (), ==, 1);
+  out = gst_harness_try_pull (h);
+  g_assert_nonnull (out);
+  g_assert_cmpuint (GST_BUFFER_PTS (out), ==, input_pts (1));
+  gst_buffer_unref (out);
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
+check_jpeg_interrupted_stop (void)
+{
+  guint i;
+
+  for (i = 0; i < 21; i++) {
+    GstHarness *h = start_jpeg (i % 2, i == 20 ? DEC_WIDTH : 160);
+    gint64 start;
+
+    mpp_mock_dec_set_output_paused (TRUE);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+    g_assert_cmpuint (mpp_mock_jpeg_attached (), ==, 2);
+    if (i < 20) {
+      mpp_mock_jpeg_fail_next_conversion ();
+      mpp_mock_dec_set_output_paused (FALSE);
+      wait_for_decoder_pause (h);
+      g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 1);
+      g_assert_null (gst_harness_try_pull (h));
+    }
+
+    /* Last case: even teardown cannot poll the two attached packets. */
+    start = g_get_monotonic_time ();
+    gst_harness_teardown (h);
+    g_assert_cmpint (g_get_monotonic_time () - start, <, 3 * G_USEC_PER_SEC);
+    g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 2);
+    if (i < 20)
+      g_assert_cmpuint (mpp_mock_dec_frame_deinits (), ==, 2);
+    g_assert_cmpuint (mpp_mock_dec_double_deinits (), ==, 0);
+    g_assert_cmpuint (mpp_mock_dec_wrong_owner_deinits (), ==, 0);
+    mpp_mock_dec_disarm ();
+    reclaim_mock_packets ();
+  }
+  g_print ("JPEG: 20 interrupted stops and one withheld pair released once\n");
+}
+
 static void
 check_rejected_compression (void)
 {
@@ -2641,6 +2718,13 @@ main (int argc, char **argv)
   if (argc == 2 && !strcmp (argv[1], "rfbc")) {
     g_assert_nonnull (g_getenv ("GST_MPP_DEC_FBC_IS_RFBC"));
     check_rejected_compression ();
+    goto done;
+  }
+
+  if (argc == 2 && !strcmp (argv[1], "jpeg")) {
+    mpp_mock_rga_set_enabled (TRUE);
+    check_jpeg_late_output ();
+    check_jpeg_interrupted_stop ();
     goto done;
   }
 
