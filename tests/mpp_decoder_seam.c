@@ -2134,6 +2134,33 @@ check_input_waits (void)
 }
 
 static void
+check_picture_eos (guint count)
+{
+  GstHarness *h = start_decoder (FALSE);
+  guint i;
+
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_set_output_paused (TRUE);
+  mpp_mock_dec_plan_flags (count - 1, FALSE, FALSE, TRUE);
+  for (i = 0; i < count; i++) {
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+  }
+  mpp_mock_dec_set_output_paused (FALSE);
+  g_assert_true (wait_for_accounted_outputs (count));
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < count; i++) {
+    GstBuffer *out = gst_harness_try_pull (h);
+    g_assert_nonnull (out);
+    g_assert_cmpuint (output_identity (out), ==, i + 1);
+    g_assert_cmpuint (GST_BUFFER_PTS (out), ==, input_pts (i));
+    gst_buffer_unref (out);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -2172,6 +2199,8 @@ main (int argc, char **argv)
   test_put_packet_result_drives_fullness ();
   test_video_drain_classifies_put_packet_errors ();
   test_drain_finishes_retained_tail_frame ();
+  check_picture_eos (2);
+  check_picture_eos (1);
   test_repeat_preserves_queued_timestamp ();
   test_reset_frees_copied_frame_list ();
   test_video_drain_failure_survives_concurrent_output_completion ();

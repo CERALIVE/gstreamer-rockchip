@@ -1485,10 +1485,9 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
     goto info_change;
   }
 
-  if (mpp_frame_get_eos (mframe)) {
-    self->task_ret = gst_mpp_dec_flush_ready_frames (decoder, TRUE);
+  /* EOS can be attached to the last displayable picture. */
+  if (mpp_frame_get_eos (mframe) && !mpp_frame_get_buffer (mframe))
     goto out;
-  }
 
   frame = gst_mpp_dec_get_frame (decoder, mpp_frame_get_pts (mframe));
   if (!frame)
@@ -1586,6 +1585,9 @@ out:
   if (mframe) {
     if (mpp_frame_get_eos (mframe)) {
       GST_INFO_OBJECT (self, "got eos");
+      if (self->task_ret == GST_FLOW_OK)
+        self->task_ret = gst_mpp_dec_flush_ready_frames (decoder,
+            !g_atomic_int_get (&self->flushing) || self->draining);
       if (self->task_ret == GST_FLOW_OK)
         self->task_ret = GST_FLOW_EOS;
     }
