@@ -1827,6 +1827,92 @@ static void push_sized_frame(GstHarness *h, guint index, gsize size,
   fail_unless_equals_int(gst_harness_push(h, frame), GST_FLOW_OK);
 }
 
+GST_START_TEST(test_h264_default_level_matrix) {
+  static const struct {
+    int width, height;
+    int level[2];
+    const char *label[2];
+  } cases[] = {
+      {640, 360, {40, 40}, {"4", "4"}},
+      {1280, 720, {40, 40}, {"4", "4"}},
+      {1920, 1080, {40, 42}, {"4", "4.2"}},
+      {1080, 1920, {40, 42}, {"4", "4.2"}},
+      {2560, 1440, {50, 51}, {"5", "5.1"}},
+      {3840, 2160, {51, 52}, {"5.1", "5.2"}},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    for (int j = 0; j < 2; j++) {
+      mpp_mock_reset();
+      GstHarness *h = gst_harness_new("mpph264enc");
+      fail_unless(h != NULL);
+      int fps = j ? 60 : 30;
+      gchar *caps = g_strdup_printf(
+          "video/x-raw,format=NV12,width=%d,height=%d,framerate=%d/1",
+          cases[i].width, cases[i].height, fps);
+      gst_harness_set_src_caps_str(h, caps);
+      g_free(caps);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:profile"), 100);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"),
+                             cases[i].level[j]);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"),
+                             cases[i].width * cases[i].height / 8 * fps);
+      assert_src_caps_string(h, "level", cases[i].label[j]);
+      gst_harness_teardown(h);
+    }
+  }
+}
+GST_END_TEST
+
+static guint take_caps_events(GstHarness *h) {
+  guint count = 0;
+  GstEvent *event;
+  while ((event = gst_harness_try_pull_event(h))) {
+    if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS)
+      count++;
+    gst_event_unref(event);
+  }
+  return count;
+}
+
+GST_START_TEST(test_h264_auto_level_only_rises_until_new_format) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "level", "auto");
+  g_object_set(h->element, "zero-copy-pkt", FALSE, "bitrate", 1500000, NULL);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=640,height=360,framerate=60/1");
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 31);
+  assert_src_caps_string(h, "level", "3.1");
+  fail_unless_equals_int(take_caps_events(h), 1);
+
+  for (guint i = 0; i < 10; i++) {
+    guint target = 2000000 + i * 100000;
+    g_object_set(h->element, "bitrate", target, NULL);
+    push_sized_frame(h, i, 640 * 360 * 3 / 2, 60);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"), target);
+  }
+  fail_unless_equals_int(take_caps_events(h), 0);
+  g_object_set(h->element, "bitrate", 30000000, NULL);
+  push_sized_frame(h, 10, 640 * 360 * 3 / 2, 60);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 41);
+  assert_src_caps_string(h, "level", "4.1");
+  fail_unless_equals_int(take_caps_events(h), 1);
+  g_object_set(h->element, "bitrate", 1500000, NULL);
+  push_sized_frame(h, 11, 640 * 360 * 3 / 2, 60);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 41);
+  assert_src_caps_string(h, "level", "4.1");
+  fail_unless_equals_int(take_caps_events(h), 0);
+
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=640,height=360,framerate=30/1");
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 30);
+  assert_src_caps_string(h, "level", "3");
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 GST_START_TEST(test_auto_bitrate_recomputes_for_new_output_geometry) {
   mpp_mock_reset();
   GstHarness *h =
@@ -2063,6 +2149,8 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_refused_temporal_ref_cfg_fails_the_apply_and_retries);
   tcase_add_test(tc, test_h264_strict_profile_peers);
   tcase_add_test(tc, test_h264_baseline_matches_constrained_peer);
+  tcase_add_test(tc, test_h264_default_level_matrix);
+  tcase_add_test(tc, test_h264_auto_level_only_rises_until_new_format);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_frame_rate);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_bitrate);
   tcase_add_test(tc, test_h264_level_is_kept_when_the_stream_conforms);
