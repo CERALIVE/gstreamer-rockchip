@@ -229,6 +229,42 @@ GST_START_TEST(test_stride_switch_drains_queued_imports) {
 }
 GST_END_TEST
 
+static GstHarness *queued_stride_change(void) {
+  mpp_mock_reset();
+  mpp_mock_enc_reject_input();
+  GstHarness *h = enc_test_harness("mpph264enc",
+      "video/x-raw(memory:DMABuf),format=NV12,width=320,height=240,framerate=30/1");
+  fail_unless_equals_int(gst_harness_push(h, stride_buffer(320, 0)), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_put_rejections, 1));
+  fail_unless(gst_pad_stop_task(GST_VIDEO_ENCODER_SRC_PAD(h->element)));
+  mpp_mock_enc_accept_input();
+  return h;
+}
+
+GST_START_TEST(test_stride_drain_survives_temporary_backpressure) {
+  GstHarness *h = queued_stride_change();
+  /* Each refused submission costs at least one 1 ms drain iteration. */
+  mpp_mock_enc_fail_put(200, MPP_NOK);
+  fail_unless_equals_int(gst_harness_push(h, stride_buffer(352, 1)), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
+GST_START_TEST(test_stride_drain_limits_silence_after_submission) {
+  GstHarness *h = queued_stride_change();
+  mpp_mock_enc_arm_reset_drain();
+  gint64 start = g_get_monotonic_time();
+  GstFlowReturn flow = gst_harness_push(h, stride_buffer(352, 1));
+  gint64 elapsed = g_get_monotonic_time() - start;
+  fail_unless_equals_int(flow, GST_FLOW_NOT_NEGOTIATED);
+  fail_unless_equals_int(mpp_mock_enc_queued_packets(), 1);
+  fail_unless(elapsed >= 2 * G_USEC_PER_SEC && elapsed < 3 * G_USEC_PER_SEC,
+      "stride drain took %" G_GINT64_FORMAT " us", elapsed);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 GST_START_TEST(test_failed_restart_during_stride_drain) {
   mpp_mock_reset();
   mpp_mock_enc_reject_input();
@@ -262,6 +298,8 @@ static Suite *enc_dmabuf_suite(void) {
   tcase_add_test(test_case, test_h264_contended_eos_preserves_dmabuf_output);
   tcase_add_test(test_case, test_h265_contended_eos_preserves_dmabuf_output);
   tcase_add_test(test_case, test_stride_switch_drains_queued_imports);
+  tcase_add_test(test_case, test_stride_drain_survives_temporary_backpressure);
+  tcase_add_test(test_case, test_stride_drain_limits_silence_after_submission);
   tcase_add_test(test_case, test_failed_restart_during_stride_drain);
   suite_add_tcase(suite, test_case);
   return suite;

@@ -1264,6 +1264,7 @@ static gboolean gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder);
 static gboolean gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder);
 
 #define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
+#define MPP_ENC_LIVE_NO_PROGRESS_US (2 * G_USEC_PER_SEC)
 
 static gboolean
 gst_mpp_enc_configure_context (GstMppEnc * self)
@@ -1916,11 +1917,11 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
 }
 
 static gboolean
-gst_mpp_enc_drain_resolution_boundary (GstVideoEncoder * encoder)
+gst_mpp_enc_drain_geometry (GstVideoEncoder * encoder)
 {
   GstMppEnc *self = GST_MPP_ENC (encoder);
   gint64 no_progress_deadline =
-      g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+      g_get_monotonic_time () + MPP_ENC_LIVE_NO_PROGRESS_US;
 
   while (self->frames || GST_MPP_ENC_PENDING (encoder)) {
     gboolean progress = FALSE;
@@ -1937,13 +1938,13 @@ gst_mpp_enc_drain_resolution_boundary (GstVideoEncoder * encoder)
 
     if (progress) {
       no_progress_deadline =
-          g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+          g_get_monotonic_time () + MPP_ENC_LIVE_NO_PROGRESS_US;
       continue;
     }
 
     if (g_get_monotonic_time () >= no_progress_deadline) {
       GST_ERROR_OBJECT (self,
-          "resolution drain timed out with %d pending and %u unsubmitted frames",
+          "geometry drain timed out with %d pending and %u unsubmitted frames",
           GST_MPP_ENC_PENDING (encoder), g_list_length (self->frames));
       return FALSE;
     }
@@ -1994,7 +1995,7 @@ gst_mpp_enc_apply_pending_resolution (GstVideoEncoder * encoder)
   /* Every queued frame was converted against the current geometry, but the
    * send path copies dimensions from the shared mpp_frame template. Finish all
    * queued and MPP-owned work before changing that template or output caps. */
-  if (!gst_mpp_enc_drain_resolution_boundary (encoder))
+  if (!gst_mpp_enc_drain_geometry (encoder))
     return FALSE;
 
   GST_MPP_ENC_PROP_LOCK (encoder);
@@ -2236,7 +2237,7 @@ gst_mpp_enc_convert (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
       src_vstride != GST_MPP_VIDEO_INFO_VSTRIDE (&self->info);
   if (strides_changed) {
     /* Queued pictures borrow the shared frame template at submission. */
-    if (!gst_mpp_enc_drain_resolution_boundary (encoder) || self->cfg_error ||
+    if (!gst_mpp_enc_drain_geometry (encoder) || self->cfg_error ||
         !gst_mpp_enc_cfg_set_s32 (self, "prep:hor_stride", src_hstride) ||
         !gst_mpp_enc_cfg_set_s32 (self, "prep:ver_stride", src_vstride))
       goto err;
@@ -2602,7 +2603,8 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
   if (!GST_MPP_ENC_FLUSHING (encoder) &&
       self->admitted_generation == g_atomic_int_get (&self->flush_generation) &&
       GST_MPP_ENC_PENDING (encoder) &&
-      g_get_monotonic_time () - self->last_progress >= 2 * G_USEC_PER_SEC) {
+      g_get_monotonic_time () - self->last_progress >=
+      MPP_ENC_LIVE_NO_PROGRESS_US) {
     /* Reset can itself block indefinitely on a silent context. */
     g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     GST_ELEMENT_ERROR (self, STREAM, ENCODE,
