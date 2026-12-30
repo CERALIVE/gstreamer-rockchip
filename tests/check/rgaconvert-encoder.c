@@ -218,7 +218,7 @@ encode_one (const gchar * codec, Size size, gboolean fit, gboolean dmabuf,
   g_object_set (filter, "caps", caps, NULL);
   g_object_set (encoder, "level", g_str_equal (codec, "mpph265enc") ? 153 : 51,
       NULL);
-  gst_bin_add_many (GST_BIN (bin), gst_object_ref (converter.element), filter,
+  gst_bin_add_many (GST_BIN (bin), GST_ELEMENT (converter.element), filter,
       encoder, NULL);
   fail_unless (gst_element_link_many (GST_ELEMENT (converter.element), filter,
           encoder, NULL));
