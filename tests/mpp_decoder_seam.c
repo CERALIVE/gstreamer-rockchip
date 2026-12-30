@@ -2258,9 +2258,8 @@ check_flush_at_shutdown_handoff (void)
 }
 
 static void
-check_drain_wait (gboolean cancel)
+check_drain_wait (GstHarness * h, gboolean cancel)
 {
-  GstHarness *h = start_decoder (FALSE);
   DecoderFinishCall call = { .h = h };
   GThread *thread;
   gint64 start;
@@ -2470,6 +2469,126 @@ start_jpeg (gboolean yuv422, gint width)
   gst_harness_set_src_caps_str (h, yuv422 ? JPEG_CAPS ",format=Y42B" :
       JPEG_CAPS ",format=I420");
   return h;
+}
+
+static void
+check_jpeg_handoff (void)
+{
+  GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
+  GstMppDecClass *klass = (GstMppDecClass *) G_OBJECT_GET_CLASS (h->element);
+  GstFlowReturn flow;
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  video_shutdown = klass->shutdown;
+  klass->shutdown = flush_before_shutdown;
+  flow = finish_decoder (h);
+  klass->shutdown = video_shutdown;
+  g_assert_cmpint (flow, ==, GST_FLOW_FLUSHING);
+  g_assert_cmpuint (mpp_mock_dec_accepted_eos (), ==, 0);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  stop_decoder (h);
+}
+
+static void
+check_jpeg_waits (void)
+{
+  GstHarness *h;
+  guint i;
+
+  h = start_jpeg (FALSE, DEC_WIDTH);
+  for (i = 0; i < 4; i++) {
+    DecoderFinishCall call = { .h = h };
+    guint before = mpp_mock_jpeg_input_poll_calls ();
+    gint64 start = g_get_monotonic_time ();
+    GThread *thread;
+
+    mpp_mock_jpeg_reject_input (TRUE);
+    thread = g_thread_new ("jpeg-input", push_thread, &call);
+    while (mpp_mock_jpeg_input_poll_calls () == before &&
+        g_get_monotonic_time () - start < G_USEC_PER_SEC)
+      g_usleep (1000);
+    g_assert_cmpuint (mpp_mock_jpeg_input_poll_calls (), >, before);
+    if (!i) {
+      g_assert_true (completed (&call, 3 * G_USEC_PER_SEC));
+      g_assert_cmpint (g_get_monotonic_time () - start, >=, 2 * G_USEC_PER_SEC);
+      g_assert_cmpint (call.result, ==, GST_FLOW_ERROR);
+      g_thread_join (thread);
+      stop_decoder (h);
+      h = start_jpeg (FALSE, DEC_WIDTH);
+      continue;
+    }
+    if (i < 3) {
+      GstSegment segment;
+      g_assert_true (gst_harness_push_event (h, gst_event_new_flush_start ()));
+      g_assert_true (completed (&call, G_USEC_PER_SEC));
+      g_assert_cmpint (call.result, ==, GST_FLOW_FLUSHING);
+      g_assert_cmpuint (mpp_mock_jpeg_input_enqueues (), ==, 0);
+      g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+      gst_segment_init (&segment, GST_FORMAT_TIME);
+      g_assert_true (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+    } else {
+      g_assert_false (completed (&call, G_USEC_PER_SEC));
+      mpp_mock_jpeg_reject_input (FALSE);
+      g_assert_true (completed (&call, G_USEC_PER_SEC));
+      g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+    }
+    g_thread_join (thread);
+  }
+  g_assert_true (wait_for_accounted_outputs (1));
+  g_assert_true (gst_harness_set_time (h, 10 * GST_SECOND));
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (3)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (2));
+  stop_decoder (h);
+
+  check_drain_wait (start_jpeg (FALSE, DEC_WIDTH), FALSE);
+  check_drain_wait (start_jpeg (FALSE, DEC_WIDTH), TRUE);
+}
+
+static void
+check_jpeg_blocked_push (gboolean drain)
+{
+  GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
+  gint blocked = FALSE;
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+  gint64 until;
+  guint i;
+
+  gst_pad_add_probe (h->sinkpad, GST_PAD_PROBE_TYPE_BUFFER, block_picture,
+      &blocked, NULL);
+  mpp_mock_dec_set_output_paused (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+  mpp_mock_jpeg_reject_input (!drain);
+  thread = g_thread_new ("jpeg-push", drain ? finish_decoder_thread : push_thread,
+      &call);
+  until = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (mpp_mock_jpeg_input_poll_calls () <= 2 && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_cmpuint (mpp_mock_jpeg_input_poll_calls (), >, 2);
+  mpp_mock_dec_set_output_paused (FALSE);
+  until = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (!g_atomic_int_get (&blocked) && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_true (g_atomic_int_get (&blocked));
+  g_assert_false (completed (&call, 5 * G_USEC_PER_SEC));
+  mpp_mock_jpeg_reject_input (FALSE);
+  g_atomic_int_set (&blocked, FALSE);
+  g_assert_true (completed (&call, G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+  if (!drain)
+    g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < (drain ? 2 : 3); i++) {
+    GstBuffer *out = gst_harness_try_pull (h);
+    g_assert_nonnull (out);
+    g_assert_cmpuint (GST_BUFFER_PTS (out), ==, input_pts (i));
+    gst_buffer_unref (out);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+  g_print ("JPEG: five-second blocked push (%s) OK\n", drain ? "EOS" : "live");
 }
 
 static void
@@ -2723,6 +2842,10 @@ main (int argc, char **argv)
 
   if (argc == 2 && !strcmp (argv[1], "jpeg")) {
     mpp_mock_rga_set_enabled (TRUE);
+    check_jpeg_waits ();
+    check_jpeg_handoff ();
+    check_jpeg_blocked_push (FALSE);
+    check_jpeg_blocked_push (TRUE);
     check_jpeg_late_output ();
     check_jpeg_interrupted_stop ();
     goto done;
@@ -2731,8 +2854,8 @@ main (int argc, char **argv)
   if (argc == 2 && !strcmp (argv[1], "waits")) {
     check_flush_after_admission ();
     check_flush_at_shutdown_handoff ();
-    check_drain_wait (FALSE);
-    check_drain_wait (TRUE);
+    check_drain_wait (start_decoder (FALSE), FALSE);
+    check_drain_wait (start_decoder (FALSE), TRUE);
     check_push_pause (TRUE);
     check_input_waits ();
     check_push_pause (FALSE);

@@ -1702,8 +1702,9 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt,
       case MPP_ERR_BUFFER_FULL:
         /* fall-through */
       case MPP_ERR_TIMEOUT:
-        if (self->mpp_type != MPP_VIDEO_CodingMJPEG &&
-            gst_mpp_dec_stalled (self, &previous, &since)) {
+        if (generation != g_atomic_int_get (&self->reset_generation))
+          return GST_FLOW_FLUSHING;
+        if (gst_mpp_dec_stalled (self, &previous, &since)) {
           GST_ELEMENT_ERROR (self, STREAM, DECODE,
               ("Decoder refused input for two seconds"), (NULL));
           return GST_FLOW_ERROR;

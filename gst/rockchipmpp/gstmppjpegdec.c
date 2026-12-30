@@ -547,7 +547,7 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   MppFrame mframe = NULL;
   MppTask mtask = NULL;
   MPP_RET ret;
-  gint reset_generation;
+  gint reset_generation = mppdec->drain_generation;
   gint64 deadline;
 
   if (!drain)
@@ -555,7 +555,11 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 
   GST_DEBUG_OBJECT (self, "sending EOS");
 
-  reset_generation = g_atomic_int_get (&mppdec->reset_generation);
+  if (reset_generation != g_atomic_int_get (&mppdec->reset_generation) ||
+      gst_mpp_dec_sink_flushing (decoder))
+    goto cancelled;
+  /* Start the shared no-progress clock before the shorter input wait. */
+  gst_mpp_dec_drain_stalled (mppdec);
   deadline = g_get_monotonic_time () + MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US;
   do {
     ret = mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_INPUT,
@@ -589,6 +593,8 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 
   mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, mframe);
 
+  if (reset_generation != g_atomic_int_get (&mppdec->reset_generation))
+    goto cancelled;
   GST_OBJECT_LOCK (self);
   self->eos_frame = mframe;
   GST_OBJECT_UNLOCK (self);
@@ -604,8 +610,11 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 error:
   *shutdown_result = GST_FLOW_ERROR;
   GST_WARNING_OBJECT (self, "failed to send EOS");
+  goto cleanup;
 
 cancelled:
+  *shutdown_result = GST_FLOW_FLUSHING;
+cleanup:
   if (mtask) {
     mpp_task_meta_set_packet (mtask, KEY_INPUT_PACKET, NULL);
     mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, NULL);
