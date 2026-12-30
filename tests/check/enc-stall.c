@@ -142,6 +142,31 @@ GST_START_TEST(test_reset_first_poll_miss_does_not_cross_segments) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_flush_poll_error_allows_new_segment) {
+  GstBus *bus = gst_bus_new();
+  GstHarness *h = live_encoder(bus);
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER(h->element);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  /* Let the output loop finish its last empty poll before arming reset. */
+  GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
+  mpp_mock_enc_fail_get(1, MPP_ERR_STREAM);
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+  gst_harness_push_event(h, gst_event_new_flush_stop(TRUE));
+  GstSegment segment;
+  gst_segment_init(&segment, GST_FORMAT_TIME);
+  fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  GstFlowReturn results[5];
+  for (guint i = 0; i < G_N_ELEMENTS(results); i++)
+    results[i] = enc_test_push(h, i + 1, 30);
+  for (guint i = 0; i < G_N_ELEMENTS(results); i++)
+    fail_unless_equals_int(results[i], GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 6));
+  stop_live_encoder(h, bus);
+}
+GST_END_TEST
+
 GST_START_TEST(test_unresolved_reset_blocks_new_input) {
   GstBus *bus = gst_bus_new();
   GstHarness *h = live_encoder(bus);
@@ -178,6 +203,7 @@ static Suite *enc_stall_suite(void) {
   tcase_add_test(tc, test_idle_then_temporary_silence);
   tcase_add_test(tc, test_slow_peer_is_not_chip_silence);
   tcase_add_test(tc, test_reset_first_poll_miss_does_not_cross_segments);
+  tcase_add_test(tc, test_flush_poll_error_allows_new_segment);
   tcase_add_test(tc, test_unresolved_reset_blocks_new_input);
   suite_add_tcase(suite, tc);
   return suite;

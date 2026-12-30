@@ -57,6 +57,7 @@ struct _GstMppEnc
   /* stop handling new frame when flushing */
   gint flushing;
   gint flush_generation;
+  gint admitted_generation;     /* stream lock */
   gint64 drain_deadline;
 
   /* drop frames when flushing but not draining */
@@ -234,6 +235,7 @@ gboolean gst_mpp_enc_cfg_set_u32 (GstMppEnc * self, const gchar * key,
 void gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
     GstMppEncRateInfo * rate);
 
+GstFlowReturn gst_mpp_enc_check_input (GstVideoEncoder * encoder);
 gboolean gst_mpp_enc_apply_properties (GstVideoEncoder * encoder);
 gboolean gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     GstMppEncSnapshotPropertiesFunc snapshot_codec_properties,

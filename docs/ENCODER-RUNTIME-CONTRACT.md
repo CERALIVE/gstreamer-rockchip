@@ -45,12 +45,15 @@ Only compressed packets can reach the peer during teardown.
 ## Real pad flush [EXISTS, host regression]
 
 FLUSH_START wakes the producer before FLUSH_STOP takes the sink stream lock.
-A frame checks the pad and keeps one cancellation generation across conversion
-and the capacity wait. The output task and post-reset polling share a 100 ms
+A frame checks the pad and keeps the generation admitted by the last start
+or completed flush. Clearing the pad flag alone does not admit input or
+restart the live timer. The output task and post-reset polling share a 100 ms
 no-progress deadline. Half is reserved for output released by reset. If a
 submitted picture still has no packet at the deadline, input returns an error
 until another flush collects it or the encoder starts a new context. This does
-not bound a blocking vendor call. `enc-teardown` exercises two flush cycles.
+not bound a blocking vendor call. A poll error still fails the flush callback,
+but if no picture remains outstanding the next segment can accept input.
+`enc-stall` checks both outcomes. `enc-teardown` exercises two flush cycles.
 
 ## EOS drain admission [EXISTS — host regression]
 
@@ -84,11 +87,11 @@ coverage is not hardware or release qualification.
 
 ## Late input during teardown [EXISTS — host regression; board rerun outstanding]
 
-All four encoder subclasses (H.264, H.265, VP8 and JPEG) check the atomic
-flushing flag **before** applying per-frame properties. A rejected frame goes
-straight to the common handler, which retains ownership of frame disposal and
-returns `GST_FLOW_FLUSHING`. Its mutex, task-start guard, capacity-wait wakeup
-and second flushing check are unchanged. A genuine property/configuration
+All four encoder subclasses (H.264, H.265, VP8 and JPEG) use the common input
+check **before** applying per-frame properties. A flushing pad or encoder, or
+a generation still waiting for flush completion, returns `GST_FLOW_FLUSHING`.
+A missing context or failed task also prevents settings writes. The common
+handler owns frame disposal and rechecks after waits. A genuine property/configuration
 failure while running still returns `GST_FLOW_NOT_NEGOTIATED`.
 
 Final `PAUSED→READY` reset stops the output task and marks properties dirty.
