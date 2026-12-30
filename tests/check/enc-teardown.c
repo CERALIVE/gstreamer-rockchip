@@ -149,6 +149,61 @@ GST_START_TEST(test_h264_late_frame) { teardown_race("mpph264enc"); } GST_END_TE
 GST_START_TEST(test_vp8_late_frame) { teardown_race("mppvp8enc"); } GST_END_TEST
 GST_START_TEST(test_jpeg_late_frame) { teardown_race("mppjpegenc"); } GST_END_TEST
 
+extern unsigned mpp_mock_enc_queued_packets(void);
+extern unsigned mpp_mock_enc_reset_generation(void);
+
+#define INPUT_CAPS "video/x-raw,format=NV12,width=320,height=240,framerate=30/1"
+
+static gpointer push_extra(gpointer data) {
+  return GINT_TO_POINTER(enc_test_push(data, 4, 30));
+}
+
+static GThread *fill_window(GstHarness *h) {
+  for (guint i = 0; i < 4; i++)
+    fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_OK);
+  GThread *producer = g_thread_new("full-window", push_extra, h);
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER(h->element);
+  gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+  gboolean converted;
+  do {
+    GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
+    GList *frames = gst_video_encoder_get_frames(encoder);
+    GstVideoCodecFrame *extra = g_list_nth_data(frames, 4);
+    converted = extra && extra->output_buffer;
+    g_list_free_full(frames, (GDestroyNotify)gst_video_codec_frame_unref);
+    GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+    if (!converted)
+      g_thread_yield();
+  } while (!converted && g_get_monotonic_time() < deadline);
+  fail_unless(converted, "producer did not reach capacity wait");
+  return producer;
+}
+
+GST_START_TEST(test_pad_flush_cancels_full_window) {
+  mpp_mock_reset();
+  GstHarness *h = enc_test_harness("mpph264enc", INPUT_CAPS);
+  g_object_set(h->element, "max-pending", 4, NULL);
+  for (guint i = 0; i < 2; i++) {
+    mpp_mock_enc_arm_reset_drain();
+    GThread *producer = fill_window(h);
+    fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 4 * (i + 1)));
+    gint64 start = g_get_monotonic_time();
+    fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+    fail_unless(gst_harness_push_event(h, gst_event_new_flush_stop(TRUE)));
+    fail_unless_equals_int(GPOINTER_TO_INT(g_thread_join(producer)), GST_FLOW_FLUSHING);
+    fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+    fail_unless_equals_int(mpp_mock_enc_reset_generation(), i + 1);
+    fail_unless_equals_int(mpp_mock_enc_packet_deinits(), 4 * (i + 1));
+    GstSegment segment;
+    gst_segment_init(&segment, GST_FORMAT_TIME);
+    fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  }
+  fail_unless_equals_int(enc_test_push(h, 5, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 9));
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_teardown_suite(void) {
   Suite *suite = suite_create("enc-teardown");
   TCase *tc = tcase_create("late-input");
@@ -157,6 +212,7 @@ static Suite *enc_teardown_suite(void) {
   tcase_add_test(tc, test_h264_late_frame);
   tcase_add_test(tc, test_vp8_late_frame);
   tcase_add_test(tc, test_jpeg_late_frame);
+  tcase_add_test(tc, test_pad_flush_cancels_full_window);
   suite_add_tcase(suite, tc);
   return suite;
 }

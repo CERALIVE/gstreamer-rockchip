@@ -1458,7 +1458,6 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
 {
   GstMppEnc *self = GST_MPP_ENC (encoder);
   GstFlowReturn result;
-  gint64 no_progress_deadline;
   gboolean fully_drained;
 
   GST_DEBUG_OBJECT (self, "resetting");
@@ -1467,6 +1466,7 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
    * lock before GST_MPP_ENC_LOCK drops it: otherwise the output task can see
    * flushing without draining and discard an EOS packet in that window. */
   self->draining = TRUE;
+  self->drain_deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
 
   /* Publish before taking mutex: handle_frame may be waiting for capacity. */
   g_atomic_int_set (&self->flushing, TRUE);
@@ -1483,15 +1483,15 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
 
   /* MPP leaves encoder output queued across reset. Drain through the normal
    * output path so stale packets cannot be assigned to the next session. */
-  no_progress_deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
-  while (g_get_monotonic_time () < no_progress_deadline) {
-    if (gst_mpp_enc_poll_packet_locked (encoder)) {
-      no_progress_deadline =
+  /* Always collect packets made available by reset, but do not give the
+   * same silent job a second timeout. */
+  do {
+    if (gst_mpp_enc_poll_packet_locked (encoder))
+      self->drain_deadline =
           g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
-      continue;
-    }
-    g_usleep (1000);
-  }
+    else if (g_get_monotonic_time () < self->drain_deadline)
+      g_usleep (1000);
+  } while (g_get_monotonic_time () < self->drain_deadline);
 
   result = self->task_ret;
   fully_drained = GST_MPP_ENC_PENDING (encoder) == 0 && self->frames == NULL;
@@ -1565,9 +1565,6 @@ gst_mpp_enc_start (GstVideoEncoder * encoder)
 
   g_mutex_init (&self->mutex);
 
-  g_mutex_init (&self->event_mutex);
-  g_cond_init (&self->event_cond);
-
   /* After gst_mpp_enc_configure_context(), so mpp_init() has opened
    * /dev/mpp_service and the kernel session this element owns is already
    * listed in the procfs summary. Resolving ownership here, on the thread
@@ -1610,9 +1607,6 @@ gst_mpp_enc_stop (GstVideoEncoder * encoder)
    * cannot be inside gst_mpp_fault_bridge_poll() while the fd closes. */
   gst_mpp_fault_bridge_free (self->fault_bridge);
   self->fault_bridge = NULL;
-
-  g_cond_clear (&self->event_cond);
-  g_mutex_clear (&self->event_mutex);
 
   g_mutex_clear (&self->mutex);
 
@@ -2478,11 +2472,10 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
 
   if (GST_MPP_ENC_FLUSHING (encoder) && GST_MPP_ENC_PENDING (encoder) &&
       !packet_progress) {
-    gint64 deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
     do {
       g_usleep (1000);
       packet_progress = gst_mpp_enc_poll_packet_locked (encoder);
-    } while (!packet_progress && g_get_monotonic_time () < deadline);
+    } while (!packet_progress && g_get_monotonic_time () < self->drain_deadline);
 
     if (!packet_progress) {
       GST_WARNING_OBJECT (self,
@@ -2491,6 +2484,9 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
       self->task_ret = GST_FLOW_FLUSHING;
     }
   }
+  if (packet_progress && self->draining)
+    self->drain_deadline =
+        g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
 
 out:
   if (self->task_ret != GST_FLOW_OK) {
@@ -2522,11 +2518,20 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
   GstBuffer *buffer;
   GstFlowReturn ret = GST_FLOW_OK;
 
+  gint generation = g_atomic_int_get (&self->flush_generation);
+  gboolean cancelled;
+
+  /* FLUSH_START may have arrived since the pad admitted this buffer. */
+  GST_OBJECT_LOCK (encoder->sinkpad);
+  cancelled = GST_PAD_IS_FLUSHING (encoder->sinkpad);
+  GST_OBJECT_UNLOCK (encoder->sinkpad);
+
   GST_DEBUG_OBJECT (self, "handling frame %d", frame->system_frame_number);
 
   GST_MPP_ENC_LOCK (encoder);
 
-  if (G_UNLIKELY (GST_MPP_ENC_FLUSHING (encoder)))
+  if (cancelled || GST_MPP_ENC_FLUSHING (encoder) ||
+      generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
 
   if (G_UNLIKELY (!GST_MPP_ENC_TASK_STARTED (encoder))) {
@@ -2554,11 +2559,13 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
     GST_MPP_ENC_WAIT (encoder,
         GST_MPP_ENC_PENDING (encoder) <
         (gint) gst_mpp_enc_get_max_pending (encoder) ||
-        GST_MPP_ENC_FLUSHING (encoder));
+        GST_MPP_ENC_FLUSHING (encoder) ||
+        generation != g_atomic_int_get (&self->flush_generation));
     GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
   }
 
-  if (G_UNLIKELY (GST_MPP_ENC_FLUSHING (encoder)))
+  if (GST_MPP_ENC_FLUSHING (encoder) ||
+      generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
 
   g_atomic_int_inc (&self->pending_frames);
@@ -2619,6 +2626,11 @@ gst_mpp_enc_change_state (GstElement * element, GstStateChange transition)
 static gboolean
 gst_mpp_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
 {
+  /* FLUSH_STOP needs the sink stream lock held by a blocked producer. */
+  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START) {
+    g_atomic_int_inc (&GST_MPP_ENC (encoder)->flush_generation);
+    GST_MPP_ENC_BROADCAST (encoder);
+  }
   if (gst_video_event_is_force_key_unit (event))
     g_atomic_int_set (&GST_MPP_ENC (encoder)->force_idr_pending, TRUE);
   return GST_VIDEO_ENCODER_CLASS (parent_class)->sink_event (encoder, event);
@@ -2637,6 +2649,8 @@ gst_mpp_enc_finalize (GObject * object)
 {
   GstMppEnc *self = GST_MPP_ENC (object);
 
+  g_cond_clear (&self->event_cond);
+  g_mutex_clear (&self->event_mutex);
   g_mutex_clear (&self->prop_mutex);
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
@@ -2644,6 +2658,8 @@ gst_mpp_enc_finalize (GObject * object)
 static void
 gst_mpp_enc_init (GstMppEnc * self)
 {
+  g_mutex_init (&self->event_mutex);
+  g_cond_init (&self->event_cond);
   g_mutex_init (&self->prop_mutex);
   gst_mpp_conversion_stats_attach (G_OBJECT (self));
 
