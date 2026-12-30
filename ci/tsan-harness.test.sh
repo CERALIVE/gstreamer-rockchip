@@ -8,6 +8,11 @@ solo=test_stop_escape_reaps_after_element_finalization
 after=test_stop_escape_keeps_inflight_submit_alive
 loop=test_error_fence_reclaims_quarantine_without_early_release
 
+if [[ ${1:-} == rkximage ]]; then
+  printf '%s\n' 'TAP version 14' '# Start of rkximage tests' "$2"
+  exit "$3"
+fi
+
 if [[ ${1:-} == fixture && $fault == rga_* ]]; then
   if [[ ${2:-} == --list-tests ]]; then
     names=(test_{1..152} "$before" "$solo" "$after" test_{156..163} "$loop")
@@ -110,6 +115,28 @@ here=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 cd "$scratch"
+check_rkximage() {
+  local status=0
+  bash -c '
+    source "$1/sanitize.sh"
+    run_sanitized_test asan "rkximage $2" 1 bash "$1/tsan-harness.test.sh" rkximage "$3" "$4"
+  ' _ "$here" "$1" "$3" "${4:-0}" > rkximage.log 2>&1 || status=$?
+  if [[ $status != "$2" ]]; then
+    cat rkximage.log >&2
+    echo "rkximage $1: expected $2, got $status for $3" >&2
+    exit 1
+  fi
+}
+check_rkximage 'modifier mask' 0 $'ok 1 /rkximage/mask\n1..1'
+check_rkximage 'aspect ratio' 0 $'ok 1 /rkximage/aspect\n1..1'
+check_rkximage 'aspect ratio' 1 '1..0'
+check_rkximage 'aspect ratio' 1 $'ok 1 /rkximage/mask\n1..1'
+check_rkximage 'modifier mask' 1 $'ok 1 /rkximage/aspect\n1..1'
+check_rkximage 'aspect ratio' 1 $'ok 1 /rkximage/aspect\nok 2 /rkximage/aspect\n1..2'
+check_rkximage 'aspect ratio' 1 $'ok 1 /rkximage/aspect # SKIP\n1..1'
+check_rkximage 'aspect ratio' 65 $'ok 1 /rkximage/aspect\n1..1' 65
+echo 'ASan rkximage scheduling checks passed'
+
 check() {
   local status=0 name='rockchipmpp GstHarness factories and caps'
   export fault=$1

@@ -12,6 +12,25 @@ run_sanitized_test() {
   local loop='' label=GstHarness
   shift 3
   local -a run=(timeout --kill-after=5 "$limit" "$@")
+  # GLib exits successfully even when -p selects no tests.
+  case "$mode:$name" in
+    'asan:rkximage modifier mask') selected=/rkximage/mask ;;
+    'asan:rkximage aspect ratio') selected=/rkximage/aspect ;;
+  esac
+  if [[ -n ${selected:-} ]]; then
+    local status=0
+    log=$("${run[@]}") || status=$?
+    printf '%s\n' "$log"
+    if ((status)); then return "$status"; fi
+    jq -Rse --arg path "$selected" '
+      split("\n") | map(select(test("^(#|TAP version [0-9]+$|$)") | not)) ==
+        ["ok 1 " + $path, "1..1"]
+    ' <<< "$log" > /dev/null || {
+      echo "Expected exactly one passing $selected case" >&2
+      return 1
+    }
+    return 0
+  fi
   if [[ $name == 'rockchiprga rgaconvert negotiation and DMA-BUF transform' ]]; then
     key=rgaconvert
     if [[ $mode == asan ]]; then sanitizer=ASan; fi
@@ -86,12 +105,14 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
 case "${1:-}" in
   asan)
     sanitize=address,undefined
+    rkximage=enabled
     export ASAN_OPTIONS=halt_on_error=1:detect_leaks=1:exitcode=65
     export LSAN_OPTIONS=exitcode=65
     export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:exitcode=65
     ;;
   tsan)
     sanitize=thread
+    rkximage=disabled
     workspace=${GITHUB_WORKSPACE:-$PWD}
     export TSAN_OPTIONS=halt_on_error=1:exitcode=66
     ;;
@@ -105,7 +126,7 @@ runtime=$(gcc -print-file-name="lib$1.so")
 export CC="${CC:-gcc}"
 export CFLAGS="${CFLAGS:-} -fno-omit-frame-pointer -fno-sanitize-recover=all"
 meson setup "$build" -Dbuildtype=debug -Db_ndebug=false \
-  -Drkximage=disabled -Dkmssrc=disabled -Drockchipmpp=enabled -Drga=enabled \
+  -Drkximage="$rkximage" -Dkmssrc=disabled -Drockchipmpp=enabled -Drga=enabled \
   -Dglib-asserts=enabled -Dgobject-cast-checks=enabled \
   -Db_sanitize="$sanitize"
 meson compile -C "$build"
@@ -143,6 +164,7 @@ jq -ce --arg mode "$1" '
   map(select(.name != "rockchipmpp plugin registration and properties" and
              .name != "rockchiprga d5 exact quality limits")) |
   if length < 15 or (unique_by(.name) | length) != length or
+     ($mode == "asan" and (["rkximage modifier mask", "rkximage aspect ratio"] - map(.name) != [])) or
      ($mode == "tsan" and (map(select(.name == "rockchipmpp GstHarness factories and caps")) | length) != 1) or
      (map(select(.name == "rockchiprga rgaconvert negotiation and DMA-BUF transform")) | length) != 1 or
      any(.[]; (.cmd[0] | startswith(env.PWD + "/") | not))
