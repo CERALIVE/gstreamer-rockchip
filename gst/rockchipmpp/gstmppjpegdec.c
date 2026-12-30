@@ -245,6 +245,8 @@ gst_mpp_jpeg_dec_discard_output (GstVideoDecoder * decoder)
       break;
     }
     gst_mpp_jpeg_dec_poll_mpp_frame (decoder, MPP_JPEG_DEC_DRAIN_POLL_MS);
+    /* A failing poll returns at once. */
+    g_usleep (1000);
   }
 }
 
@@ -501,24 +503,29 @@ gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
 {
   GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
+  gint generation = g_atomic_int_get (&mppdec->reset_generation);
   MppPacket mpkt = NULL;
   MppTask mtask = NULL;
   MppFrame mframe = NULL;
   MppMeta meta;
+  MPP_RET ret;
   gboolean stale;
 
-  if (mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_OUTPUT, timeout_ms))
-    return NULL;
+  ret = mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_OUTPUT, timeout_ms);
+  if (ret == MPP_OK)
+    ret = mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, &mtask);
 
-  mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, &mtask);
-  if (!mtask)
+  /* MPP_NOK means that nothing is queued. Dequeue says so when something
+   * else, such as a reset, woke the poll. */
+  if (ret == MPP_NOK || ret == MPP_ERR_TIMEOUT || (ret == MPP_OK && !mtask))
     return NULL;
+  if (ret != MPP_OK)
+    goto failed;
 
   mpp_task_meta_get_frame (mtask, KEY_OUTPUT_FRAME, &mframe);
-  if (!mframe) {
-    mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
-    return NULL;
-  }
+  ret = mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
+  if (!mframe)
+    goto failed;
 
   meta = mpp_frame_get_meta (mframe);
   mpp_meta_get_packet (meta, KEY_INPUT_PACKET, &mpkt);
@@ -530,11 +537,14 @@ gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
   if (mpkt)
     mpp_packet_deinit (&mpkt);
 
-  mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
-
-  if (stale)
+  if (stale || ret != MPP_OK)
     mpp_frame_deinit (&mframe);
-  return mframe;
+  if (ret == MPP_OK)
+    return mframe;
+
+failed:
+  gst_mpp_dec_output_failed (decoder, generation, ret);
+  return NULL;
 }
 
 /* MPP's reset does not take back what its JPEG worker already has. The output

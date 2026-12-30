@@ -2199,9 +2199,8 @@ check_flush_after_admission (void)
 }
 
 static void
-check_poll_during_flush (void)
+check_poll_during_flush (GstHarness * h)
 {
-  GstHarness *h = start_decoder (FALSE);
   GstMppDecClass *klass = (GstMppDecClass *) G_OBJECT_GET_CLASS (h->element);
   GstBus *bus = gst_bus_new ();
 
@@ -2718,9 +2717,8 @@ check_rejected_compression (void)
 }
 
 static void
-check_output_failure (gboolean ready)
+check_output_failure (GstHarness * h, gboolean ready)
 {
-  GstHarness *h = start_decoder (FALSE);
   GstBus *bus = gst_bus_new ();
   GstMessage *message;
   GError *error = NULL;
@@ -2751,9 +2749,75 @@ check_output_failure (gboolean ready)
       ==, GST_TASK_PAUSED);
   g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_ERROR);
   g_assert_cmpuint (mpp_mock_dec_outputs (), ==, 1);
+  g_assert_null (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR));
   gst_element_set_bus (h->element, NULL);
   gst_object_unref (bus);
   stop_decoder (h);
+}
+
+static guint dequeue_calls, returned_tasks;
+static gboolean refuse_task_return;
+
+/* A woken poll reports success with nothing queued. MPP says so only here. */
+static MPP_RET
+dequeue_task (MppCtx ctx, MppPortType port, MppTask * task)
+{
+  if (port == MPP_PORT_OUTPUT) {
+    dequeue_calls++;
+    if (dequeue_calls == 1)
+      return MPP_NOK;
+    if (dequeue_calls == 3 && !refuse_task_return)
+      return MPP_ERR_INIT;
+  }
+  return original_api->dequeue (ctx, port, task);
+}
+
+static MPP_RET
+return_task (MppCtx ctx, MppPortType port, MppTask task)
+{
+  MPP_RET ret = original_api->enqueue (ctx, port, task);
+
+  if (port == MPP_PORT_OUTPUT && ++returned_tasks == 2 && refuse_task_return)
+    return MPP_ERR_INIT;
+  return ret;
+}
+
+static void
+check_jpeg_task_failure (gboolean on_return)
+{
+  GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
+  GstBus *bus = gst_bus_new ();
+  GstMessage *message;
+  GError *error = NULL;
+
+  original_api = dec->mpi;
+  observed.dequeue = dequeue_task;
+  observed.enqueue = return_task;
+  dec->mpi = &observed;
+  dequeue_calls = returned_tasks = 0;
+  refuse_task_return = on_return;
+  gst_element_set_bus (h->element, bus);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  g_assert_null (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR));
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+  message = gst_bus_timed_pop_filtered (bus, GST_SECOND, GST_MESSAGE_ERROR);
+  g_assert_nonnull (message);
+  gst_message_parse_error (message, &error, NULL);
+  g_assert_error (error, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE);
+  g_clear_error (&error);
+  gst_message_unref (message);
+  wait_for_decoder_pause (h);
+  g_assert_cmpuint (mpp_mock_dec_accounted_outputs (), ==, 1);
+  gst_element_set_bus (h->element, NULL);
+  gst_object_unref (bus);
+  gst_harness_teardown (h);
+  g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 2);
+  g_assert_cmpuint (mpp_mock_dec_double_deinits (), ==, 0);
+  mpp_mock_dec_disarm ();
+  reclaim_mock_packets ();
 }
 
 static gpointer
@@ -2887,6 +2951,10 @@ main (int argc, char **argv)
     check_jpeg_late_output ();
     check_jpeg_interrupted_stop ();
     check_jpeg_slow_stop ();
+    check_poll_during_flush (start_jpeg (FALSE, DEC_WIDTH));
+    check_output_failure (start_jpeg (FALSE, DEC_WIDTH), FALSE);
+    check_jpeg_task_failure (FALSE);
+    check_jpeg_task_failure (TRUE);
     goto done;
   }
 
@@ -2915,7 +2983,7 @@ main (int argc, char **argv)
   }
 
   test_reset_releases_cached_mpp_frame ();
-  check_poll_during_flush ();
+  check_poll_during_flush (start_decoder (FALSE));
   test_packet_ownership_is_decided_before_send ();
   test_put_packet_result_drives_fullness ();
   test_video_drain_classifies_put_packet_errors ();
@@ -2940,8 +3008,8 @@ main (int argc, char **argv)
   check_group_detach (FALSE);
   check_group_detach (TRUE);
   check_rejected_compression ();
-  check_output_failure (TRUE);
-  check_output_failure (FALSE);
+  check_output_failure (start_decoder (FALSE), TRUE);
+  check_output_failure (start_decoder (FALSE), FALSE);
   check_failed_format_drain (FALSE);
   check_failed_format_drain (TRUE);
   check_slow_format_drain ();

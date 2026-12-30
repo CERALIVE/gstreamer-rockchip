@@ -248,6 +248,26 @@ gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder)
   return flushing;
 }
 
+/* Ends the output task on a hard MPP error, unless a flush or stop explains it.
+ * The generation is the one read before the failed call. */
+void
+gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
+    MPP_RET ret)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  if (generation == g_atomic_int_get (&self->reset_generation) &&
+      !gst_mpp_dec_sink_flushing (decoder) &&
+      (!g_atomic_int_get (&self->flushing) || self->draining)) {
+    self->task_ret = GST_FLOW_ERROR;
+    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+        ("Failed to get decoder output"), ("MPP result %d", ret));
+    gst_pad_pause_task (decoder->srcpad);
+  }
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+}
+
 static gboolean
 gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
 {
