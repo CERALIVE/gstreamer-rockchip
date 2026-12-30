@@ -123,6 +123,18 @@ G_DEFINE_TYPE_WITH_CODE (GstRgaCompositor, gst_rga_compositor,
     G_IMPLEMENT_INTERFACE (GST_TYPE_CHILD_PROXY,
         gst_rga_compositor_child_proxy_init));
 
+#ifdef RGA_COMPOSITOR_CHECK
+static _Thread_local GstPad *sampling_inset;
+extern void rgacompositor_sampled (GstElement * element);
+extern void rgacompositor_releasing (GstElement * element);
+
+GMutex *
+rgacompositor_layout_mutex (GstElement * element)
+{
+  return &GST_RGA_COMPOSITOR (element)->lock;
+}
+#endif
+
 GType
 gst_rga_compositor_layout_get_type (void)
 {
@@ -182,6 +194,10 @@ gst_rga_compositor_pad_get_property (GObject * object, guint prop_id,
       return;
   }
   GST_OBJECT_UNLOCK (pad);
+#ifdef RGA_COMPOSITOR_CHECK
+  if (prop_id == PROP_PAD_XPOS && sampling_inset == GST_PAD (pad))
+    rgacompositor_sampled (GST_ELEMENT (GST_OBJECT_PARENT (pad)));
+#endif
 }
 
 static void
@@ -726,7 +742,14 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
   guint i;
   GstFlowReturn flow = GST_FLOW_OK;
 
+#ifdef RGA_COMPOSITOR_CHECK
+  sampling_inset = g_object_get_data (G_OBJECT (self), "pause-after-x");
+#endif
   count = gst_rga_compositor_collect_inputs (videoaggregator, inputs);
+#ifdef RGA_COMPOSITOR_CHECK
+  sampling_inset = NULL;
+  rgacompositor_sampled (GST_ELEMENT (self));
+#endif
   if (count == 0)
     return GST_FLOW_OK;
   if (!inputs[0].buffer) {
@@ -1167,6 +1190,9 @@ gst_rga_compositor_release_pad (GstElement * element, GstPad * pad)
   g_mutex_lock (&self->lock);
   gst_child_proxy_child_removed (GST_CHILD_PROXY (self), G_OBJECT (pad),
       GST_OBJECT_NAME (pad));
+#ifdef RGA_COMPOSITOR_CHECK
+  rgacompositor_releasing (element);
+#endif
   GST_ELEMENT_CLASS (gst_rga_compositor_parent_class)->release_pad (element,
       pad);
   g_mutex_unlock (&self->lock);
