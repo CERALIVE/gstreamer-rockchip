@@ -297,7 +297,7 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
 
   GST_DEBUG_OBJECT (self, "resetting");
 
-  self->flushing = TRUE;
+  g_atomic_int_set (&self->flushing, TRUE);
   self->draining = drain;
 
   shutdown_result = gst_mpp_dec_stop_task (decoder, drain);
@@ -305,7 +305,7 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
   result = self->task_ret == GST_FLOW_EOS ? GST_FLOW_OK : self->task_ret;
   if (shutdown_result != GST_FLOW_OK)
     result = shutdown_result;
-  self->flushing = final;
+  g_atomic_int_set (&self->flushing, final);
   self->draining = FALSE;
 
   if (self->mpp_frame) {
@@ -357,7 +357,7 @@ gst_mpp_dec_start (GstVideoDecoder * decoder)
 
   self->task_ret = GST_FLOW_OK;
   self->decoded_frames = 0;
-  self->flushing = FALSE;
+  g_atomic_int_set (&self->flushing, FALSE);
   g_atomic_int_set (&self->reset_generation, 0);
 
   /* Prefer using MPP PTS */
@@ -1422,7 +1422,8 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   MppFrame mframe;
   int timeout, mode;
 
-  timeout = self->flushing ? MPP_TIMEOUT_NON_BLOCK : MPP_OUTPUT_TIMEOUT_MS;
+  timeout = g_atomic_int_get (&self->flushing) ?
+      MPP_TIMEOUT_NON_BLOCK : MPP_OUTPUT_TIMEOUT_MS;
 
   mframe = klass->poll_mpp_frame (decoder, timeout);
   /* Likely due to timeout */
@@ -1451,7 +1452,7 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   if (!frame)
     goto no_frame;
 
-  if (self->flushing && !self->draining)
+  if (g_atomic_int_get (&self->flushing) && !self->draining)
     goto drop;
 
   if (!mpp_frame_get_buffer (mframe))
@@ -1586,8 +1587,14 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
   GstMppDec *self = GST_MPP_DEC (decoder);
 
   while (1) {
-    if (self->task_ret != GST_FLOW_OK)
-      return self->task_ret;
+    GstFlowReturn task_ret;
+
+    GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+    task_ret = self->task_ret;
+    GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+
+    if (task_ret != GST_FLOW_OK)
+      return task_ret;
 
     switch (klass->send_mpp_packet (decoder, mpkt, MPP_INPUT_TIMEOUT_MS)) {
       case MPP_OK:
@@ -1620,7 +1627,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 
   GST_DEBUG_OBJECT (self, "handling frame %d", frame->system_frame_number);
 
-  if (G_UNLIKELY (self->flushing))
+  if (G_UNLIKELY (g_atomic_int_get (&self->flushing)))
     goto flushing;
 
   if (!self->allocator) {
