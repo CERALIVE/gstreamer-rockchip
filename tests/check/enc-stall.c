@@ -1,4 +1,5 @@
 #include "enc-window.h"
+#include "../../gst/rockchipmpp/gstmppenc.h"
 
 extern void mpp_mock_enc_reject_input(void);
 extern void mpp_mock_enc_release_packets(unsigned count);
@@ -95,6 +96,79 @@ GST_START_TEST(test_slow_peer_is_not_chip_silence) {
 }
 GST_END_TEST
 
+extern void mpp_mock_dec_pause_next_reset(void);
+extern unsigned mpp_mock_dec_reset_paused(void);
+extern void mpp_mock_dec_resume_reset(void);
+
+static gpointer flush_stop(gpointer data) {
+  return GINT_TO_POINTER(gst_harness_push_event(data, gst_event_new_flush_stop(TRUE)));
+}
+
+GST_START_TEST(test_reset_first_poll_miss_does_not_cross_segments) {
+  GstBus *bus = gst_bus_new();
+  GstHarness *h = live_encoder(bus);
+  GstMppEnc *enc = (GstMppEnc *)h->element;
+  gst_harness_set_drop_buffers(h, FALSE);
+  mpp_mock_enc_arm_reset_drain();
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 1));
+  mpp_mock_dec_pause_next_reset();
+  gint64 start = g_get_monotonic_time();
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+  GThread *stop = g_thread_new("flush-stop", flush_stop, h);
+  fail_unless(enc_test_wait_uint(mpp_mock_dec_reset_paused, 1));
+  mpp_mock_enc_fail_get(1, MPP_ERR_TIMEOUT);
+  mpp_mock_dec_resume_reset();
+  fail_unless(GPOINTER_TO_INT(g_thread_join(stop)));
+  fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+  GstSegment segment;
+  gst_segment_init(&segment, GST_FORMAT_TIME);
+  fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  fail_unless_equals_int(enc_test_push(h, 100, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  GstBuffer *packet = gst_harness_try_pull(h);
+  guint8 id;
+  fail_unless(packet && gst_buffer_extract(packet, 0, &id, 1) == 1);
+  fail_unless_equals_uint64(GST_BUFFER_PTS(packet), gst_util_uint64_scale(100, GST_SECOND, 30));
+  gst_buffer_unref(packet);
+  GstMessage *error = gst_bus_timed_pop_filtered(bus, 2500 * GST_MSECOND, GST_MESSAGE_ERROR);
+  g_print("new packet=%u pending=%d idle error=%d\n", id,
+          g_atomic_int_get(&enc->pending_frames), error != NULL);
+  fail_unless_equals_int(id, 2);
+  fail_unless_equals_int(g_atomic_int_get(&enc->pending_frames), 0);
+  fail_if(error);
+  fail_unless_equals_int(gst_harness_buffers_in_queue(h), 0);
+  stop_live_encoder(h, bus);
+}
+GST_END_TEST
+
+GST_START_TEST(test_unresolved_reset_blocks_new_input) {
+  GstBus *bus = gst_bus_new();
+  GstHarness *h = live_encoder(bus);
+  mpp_mock_enc_arm_reset_drain();
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 1));
+  mpp_mock_enc_fail_get(G_MAXUINT, MPP_ERR_TIMEOUT);
+  gint64 start = g_get_monotonic_time();
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+  gst_harness_push_event(h, gst_event_new_flush_stop(TRUE));
+  fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+  fail_unless_equals_int(mpp_mock_enc_packet_deinits(), 0);
+  GstSegment segment;
+  gst_segment_init(&segment, GST_FORMAT_TIME);
+  fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_ERROR);
+  mpp_mock_enc_fail_get(0, MPP_ERR_TIMEOUT);
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_stop(TRUE)));
+  fail_unless_equals_int(mpp_mock_enc_packet_deinits(), 1);
+  fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  fail_unless_equals_int(enc_test_push(h, 2, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  stop_live_encoder(h, bus);
+}
+GST_END_TEST
+
 static Suite *enc_stall_suite(void) {
   Suite *suite = suite_create("enc-stall");
   TCase *tc = tcase_create("progress");
@@ -103,6 +177,8 @@ static Suite *enc_stall_suite(void) {
   tcase_add_test(tc, test_refusing_chip);
   tcase_add_test(tc, test_idle_then_temporary_silence);
   tcase_add_test(tc, test_slow_peer_is_not_chip_silence);
+  tcase_add_test(tc, test_reset_first_poll_miss_does_not_cross_segments);
+  tcase_add_test(tc, test_unresolved_reset_blocks_new_input);
   suite_add_tcase(suite, tc);
   return suite;
 }

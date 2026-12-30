@@ -47,7 +47,9 @@ Only compressed packets can reach the peer during teardown.
 FLUSH_START wakes the producer before FLUSH_STOP takes the sink stream lock.
 A frame checks the pad and keeps one cancellation generation across conversion
 and the capacity wait. The output task and post-reset polling share a 100 ms
-no-progress deadline. Packets made available by reset still drain. This does
+no-progress deadline. Half is reserved for output released by reset. If a
+submitted picture still has no packet at the deadline, input returns an error
+until another flush collects it or the encoder starts a new context. This does
 not bound a blocking vendor call. `enc-teardown` exercises two flush cycles.
 
 ## EOS drain admission [EXISTS — host regression]
