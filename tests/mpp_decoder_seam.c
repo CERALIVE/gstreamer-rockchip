@@ -1947,6 +1947,57 @@ test_refused_picture_at_range_switch_is_released (void)
 
 #ifdef HAVE_RGA
 static void
+check_hd_round_trip (gboolean fixed)
+{
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  GAsyncQueue *pictures = g_async_queue_new ();
+  guint i;
+
+  if (fixed)
+    g_object_set (h->element, "width", 1920, "height", 1080, NULL);
+  mpp_mock_dec_arm (1920, 1080);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_rga_set_enabled (TRUE);
+  gst_harness_set_src_caps_str (h, "video/x-h264,parsed=true,"
+      "stream-format=byte-stream,alignment=au,width=1920,height=1080,framerate=30/1");
+  gst_pad_add_probe (h->sinkpad, GST_PAD_PROBE_TYPE_BUFFER, record_picture,
+      pictures, NULL);
+  mpp_mock_dec_plan_size (1, 1280, 720);
+  mpp_mock_dec_plan_size (2, 1920, 1080);
+  for (i = 0; i < 3; i++) {
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+    /* Only the scaled middle picture may leave without the next picture. */
+    g_assert_cmpint (g_async_queue_length (pictures), ==, fixed && i == 1 ? 2 : i);
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < 3; i++) {
+    DeliveredPicture *picture = g_async_queue_try_pop (pictures);
+    GstBuffer *out = gst_harness_try_pull (h);
+    gboolean scaled = fixed && i == 1;
+
+    g_assert_nonnull (picture);
+    g_assert_nonnull (out);
+    if (!scaled)
+      g_assert_cmpuint (output_identity (out), ==, i + 1);
+    g_assert_cmpuint (picture->pts, ==, input_pts (i));
+    g_assert_cmpuint (picture->width, ==, !fixed && i == 1 ? 1280 : 1920);
+    g_assert_cmpuint (picture->height, ==, !fixed && i == 1 ? 720 : 1080);
+    g_assert_cmpint (picture->caps_width, ==, (gint) picture->width);
+    g_assert_cmpint (picture->caps_height, ==, (gint) picture->height);
+    gst_buffer_unref (out);
+    g_free (picture->label);
+    g_free (picture);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  g_assert_cmpint (g_async_queue_length (pictures), ==, 0);
+  stop_decoder (h);
+  g_async_queue_unref (pictures);
+  mpp_mock_rga_set_enabled (FALSE);
+}
+
+static void
 test_range_switch_reaches_converted_output (void)
 {
   g_print ("== range switch, converted output ==\n");
@@ -2352,6 +2403,8 @@ main (int argc, char **argv)
 #ifdef HAVE_RGA
   test_range_switch_reaches_converted_output ();
   test_size_switch_to_scaled_output_keeps_the_order ();
+  check_hd_round_trip (FALSE);
+  check_hd_round_trip (TRUE);
 #else
   g_print ("range switch, converted output: SKIP (built without RGA)\n");
   g_print ("size switch, fixed output size: SKIP (built without RGA)\n");

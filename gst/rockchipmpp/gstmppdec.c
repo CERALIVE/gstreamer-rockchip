@@ -1003,6 +1003,8 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
 
     hstride = 0;
     vstride = 0;
+  } else {
+    self->convert = FALSE;
   }
 
   if (afbc || rfbc) {
