@@ -2590,7 +2590,8 @@ not_negotiated:
   ret = GST_FLOW_NOT_NEGOTIATED;
   goto drop;
 drop:
-  GST_WARNING_OBJECT (self, "can't handle this frame");
+  /* Until submission, output_buffer holds converted pixels, not a packet. */
+  gst_buffer_replace (&frame->output_buffer, NULL);
   gst_video_encoder_finish_frame (encoder, frame);
 
   GST_MPP_ENC_UNLOCK (encoder);

@@ -1,5 +1,10 @@
 # Encoder runtime contract
 
+## Cancelled input [EXISTS, host regression]
+
+A cancelled picture releases its converted pixels before finishing the frame.
+Only compressed packets can reach the peer during teardown.
+
 ## Real pad flush [EXISTS, host regression]
 
 FLUSH_START wakes the producer before FLUSH_STOP takes the sink stream lock.

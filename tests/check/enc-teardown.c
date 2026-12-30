@@ -204,6 +204,30 @@ GST_START_TEST(test_pad_flush_cancels_full_window) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_stop_never_pushes_converted_input) {
+  mpp_mock_reset();
+  mpp_mock_enc_arm_reset_drain();
+  GstHarness *h = enc_test_harness("mpph264enc", INPUT_CAPS);
+  gst_harness_set_drop_buffers(h, FALSE);
+  g_object_set(h->element, "max-pending", 4, NULL);
+  GThread *producer = fill_window(h);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 4));
+  gint64 start = g_get_monotonic_time();
+  fail_unless_equals_int(gst_element_set_state(h->element, GST_STATE_READY),
+                         GST_STATE_CHANGE_SUCCESS);
+  fail_unless_equals_int(GPOINTER_TO_INT(g_thread_join(producer)), GST_FLOW_FLUSHING);
+  fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+  GstBuffer *packet;
+  while ((packet = gst_harness_try_pull(h))) {
+    fail_unless_equals_uint64(gst_buffer_get_size(packet), 1);
+    fail_if(GST_BUFFER_PTS(packet) == gst_util_uint64_scale(4, GST_SECOND, 30));
+    gst_buffer_unref(packet);
+  }
+  fail_unless_equals_int(mpp_mock_enc_packet_deinits(), 4);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_teardown_suite(void) {
   Suite *suite = suite_create("enc-teardown");
   TCase *tc = tcase_create("late-input");
@@ -213,6 +237,7 @@ static Suite *enc_teardown_suite(void) {
   tcase_add_test(tc, test_vp8_late_frame);
   tcase_add_test(tc, test_jpeg_late_frame);
   tcase_add_test(tc, test_pad_flush_cancels_full_window);
+  tcase_add_test(tc, test_stop_never_pushes_converted_input);
   suite_add_tcase(suite, tc);
   return suite;
 }
