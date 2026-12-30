@@ -487,6 +487,7 @@ gst_mpp_h264_enc_set_src_caps (GstVideoEncoder * encoder,
 {
   GstStructure *structure;
   GstCaps *caps;
+  GEnumClass *profiles;
   gchar *string;
 
   caps = gst_caps_new_empty_simple ("video/x-h264");
@@ -496,9 +497,10 @@ gst_mpp_h264_enc_set_src_caps (GstVideoEncoder * encoder,
       G_TYPE_STRING, "byte-stream", NULL);
   gst_structure_set (structure, "alignment", G_TYPE_STRING, "au", NULL);
 
-  string = g_enum_to_string (GST_TYPE_MPP_H264_ENC_PROFILE, profile);
-  gst_structure_set (structure, "profile", G_TYPE_STRING, string, NULL);
-  g_free (string);
+  profiles = g_type_class_ref (GST_TYPE_MPP_H264_ENC_PROFILE);
+  gst_structure_set (structure, "profile", G_TYPE_STRING,
+      g_enum_get_value (profiles, profile)->value_nick, NULL);
+  g_type_class_unref (profiles);
 
   string = g_enum_to_string (GST_TYPE_MPP_H264_ENC_LEVEL, level);
   gst_structure_set (structure, "level", G_TYPE_STRING, string, NULL);

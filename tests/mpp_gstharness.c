@@ -1444,6 +1444,31 @@ static GstHarness *start_level_harness(const char *factory, const char *caps,
   return h;
 }
 
+static void check_h264_peer(const char *profile, const char *expected) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "profile", profile);
+  g_object_set(h->element, "zero-copy-pkt", FALSE, NULL);
+  gchar *caps = g_strdup_printf("video/x-h264,profile=%s", expected);
+  gst_harness_set_sink_caps_str(h, caps);
+  g_free(caps);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  assert_src_caps_string(h, "profile", expected);
+  fail_unless_equals_int(push_encoder_frame(h, 0), GST_FLOW_OK);
+  GstBuffer *out = gst_harness_pull(h);
+  fail_unless(out != NULL);
+  gst_buffer_unref(out);
+  gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_h264_strict_profile_peers) {
+  check_h264_peer("high", "high");
+  check_h264_peer("main", "main");
+}
+GST_END_TEST
+
 /* 1920x1088 is 8160 macroblocks, inside level 4's 8192 frame-size limit, so
  * MPP's own correction (h264e_sps.c tests max_MBs and nothing else) leaves the
  * level alone -- while 60fps of them is 489600 MB/s against level 4's 245760
@@ -2031,6 +2056,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_drop_threshold_uses_the_key_mpp_actually_registers);
   tcase_add_test(tc, test_rejected_config_key_fails_the_apply);
   tcase_add_test(tc, test_refused_temporal_ref_cfg_fails_the_apply_and_retries);
+  tcase_add_test(tc, test_h264_strict_profile_peers);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_frame_rate);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_bitrate);
   tcase_add_test(tc, test_h264_level_is_kept_when_the_stream_conforms);
