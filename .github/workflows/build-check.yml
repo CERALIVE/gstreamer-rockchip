@@ -199,8 +199,15 @@ jobs:
       - name: meson compile
         run: meson compile -C build
 
+      # Meson hides the output of a passing suite. Have Check log every test to
+      # stdout, which Meson keeps in testlog.txt, then list the results by name.
       - name: meson test
+        env:
+          CK_LOG_FILE_NAME: "-"
         run: meson test -C build --print-errorlogs
+
+      - name: List GstCheck results by test name
+        run: grep -E '\.c:[0-9]+:[PFES]:' build/meson-logs/testlog.txt
 
       - name: Reject an improcessOpt load-time dependency
         run: |

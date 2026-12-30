@@ -47,6 +47,7 @@ struct _GstRgaCompositor
 {
   GstVideoAggregator parent;
   GMutex lock;
+  gboolean requesting[2];       /* element object lock */
   GstMppRgaBackend *backend;
   GstAllocator *allocator;
   GstBufferPool *overlay_pool;
@@ -122,6 +123,16 @@ G_DEFINE_TYPE_WITH_CODE (GstRgaCompositor, gst_rga_compositor,
     GST_TYPE_VIDEO_AGGREGATOR,
     G_IMPLEMENT_INTERFACE (GST_TYPE_CHILD_PROXY,
         gst_rga_compositor_child_proxy_init));
+
+#ifdef RGA_COMPOSITOR_CHECK
+extern void rgacompositor_releasing (GstElement * element);
+
+GMutex *
+rgacompositor_layout_mutex (GstElement * element)
+{
+  return &GST_RGA_COMPOSITOR (element)->lock;
+}
+#endif
 
 GType
 gst_rga_compositor_layout_get_type (void)
@@ -346,27 +357,12 @@ gst_rga_compositor_input_clear (GstRgaCompositorInput * input)
   gst_clear_object (&input->pad);
 }
 
-static void
-gst_rga_compositor_input_snapshot (GstRgaCompositorInput * input)
-{
-  GstVideoAggregatorPad *video_pad = GST_VIDEO_AGGREGATOR_PAD (input->pad);
-
-  GST_OBJECT_LOCK (input->pad);
-  input->info = video_pad->info;
-  GST_OBJECT_UNLOCK (input->pad);
-  g_object_get (input->pad, "xpos", &input->config.xpos,
-      "ypos", &input->config.ypos, "width", &input->config.width,
-      "height", &input->config.height, "alpha", &input->config.alpha,
-      "zorder", &input->config.zorder, NULL);
-}
-
 static guint
 gst_rga_compositor_collect_inputs (GstVideoAggregator * videoaggregator,
     GstRgaCompositorInput inputs[2])
 {
   GList *node;
   guint count = 0;
-  guint i;
 
   GST_OBJECT_LOCK (videoaggregator);
   for (node = GST_ELEMENT (videoaggregator)->sinkpads; node; node = node->next) {
@@ -386,9 +382,6 @@ gst_rga_compositor_collect_inputs (GstVideoAggregator * videoaggregator,
   }
   GST_OBJECT_UNLOCK (videoaggregator);
 
-  for (i = 0; i < 2; i++)
-    if (inputs[i].buffer)
-      gst_rga_compositor_input_snapshot (&inputs[i]);
   return count;
 }
 
@@ -740,7 +733,29 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
   g_mutex_lock (&self->lock);
   backend = self->backend;
   layout = self->layout;
+  /* Keep layout publication out of both reads. A single pad lock keeps
+   * a move and resize from pairing an old position with a new size. */
+  for (i = 0; i < 2; i++) {
+    GstRgaCompositorPad *pad = inputs[i].pad;
+    GstRgaCompositorPadConfig *config = &inputs[i].config;
+
+    if (!pad)
+      continue;
+    GST_OBJECT_LOCK (pad);
+    inputs[i].info = pad->parent.info;
+    config->xpos = pad->xpos;
+    config->ypos = pad->ypos;
+    config->width = pad->width;
+    config->height = pad->height;
+    config->alpha = pad->alpha;
+    GST_OBJECT_UNLOCK (pad);
+  }
   g_mutex_unlock (&self->lock);
+
+  if (inputs[1].buffer) {
+    for (i = 0; i < 2; i++)
+      g_object_get (inputs[i].pad, "zorder", &inputs[i].config.zorder, NULL);
+  }
 
   if (!gst_rga_compositor_frame_from_buffer (output_buffer,
           &videoaggregator->info, GST_VIDEO_FORMAT_NV12, &output_frame,
@@ -889,10 +904,18 @@ gst_rga_compositor_get_allocator (GstRgaCompositor * self)
   GstAllocator *allocator;
 
   g_mutex_lock (&self->lock);
-  if (!self->allocator)
-    self->allocator = gst_rga_dma_heap_allocator_new ();
   allocator = self->allocator ? gst_object_ref (self->allocator) : NULL;
   g_mutex_unlock (&self->lock);
+  if (!allocator) {
+    GstAllocator *candidate = gst_rga_dma_heap_allocator_new ();
+
+    g_mutex_lock (&self->lock);
+    if (!self->allocator)
+      self->allocator = g_steal_pointer (&candidate);
+    allocator = self->allocator ? gst_object_ref (self->allocator) : NULL;
+    g_mutex_unlock (&self->lock);
+    gst_clear_object (&candidate);
+  }
   return allocator;
 }
 
@@ -1080,6 +1103,11 @@ gst_rga_compositor_create_output_buffer (GstVideoAggregator * videoaggregator,
     gst_rga_compositor_input_clear (&inputs[1]);
     return GST_FLOW_OK;
   }
+  if (count == 1) {
+    GST_OBJECT_LOCK (inputs[0].pad);
+    inputs[0].info = inputs[0].pad->parent.info;
+    GST_OBJECT_UNLOCK (inputs[0].pad);
+  }
   if (count == 1 && inputs[0].index == 0 &&
       inputs[0].info.finfo && videoaggregator->info.finfo &&
       GST_VIDEO_INFO_FORMAT (&inputs[0].info) == GST_VIDEO_FORMAT_NV12 &&
@@ -1111,7 +1139,7 @@ gst_rga_compositor_request_new_pad (GstElement * element,
   GstRgaCompositor *self = GST_RGA_COMPOSITOR (element);
   GstElementClass *parent_class = GST_ELEMENT_CLASS
       (gst_rga_compositor_parent_class);
-  gboolean used[2] = { FALSE, FALSE };
+  gboolean used[2];
   const gchar *name = requested_name;
   gchar generated_name[7];
   GstPad *pad = NULL;
@@ -1122,8 +1150,11 @@ gst_rga_compositor_request_new_pad (GstElement * element,
     return parent_class->request_new_pad (element, template, requested_name,
         caps);
 
-  g_mutex_lock (&self->lock);
+  /* Reserve the slot, not a lock, across parent calls and notifications.
+   * Parent release takes the video aggregator lock held during rendering. */
   GST_OBJECT_LOCK (element);
+  used[0] = self->requesting[0];
+  used[1] = self->requesting[1];
   for (node = element->sinkpads; node; node = node->next) {
     guint existing_index;
 
@@ -1131,32 +1162,38 @@ gst_rga_compositor_request_new_pad (GstElement * element,
         existing_index < 2)
       used[existing_index] = TRUE;
   }
-  GST_OBJECT_UNLOCK (element);
-
   if (!name || strchr (name, '%')) {
     index = used[0] ? 1 : 0;
     if (used[index])
-      goto out;
-    g_snprintf (generated_name, sizeof (generated_name), "sink_%u", index);
-    name = generated_name;
+      goto unavailable;
+    name = NULL;
   } else {
     if (!gst_rga_compositor_name_index (name, &index) || index > 1 ||
         used[index])
-      goto out;
+      goto unavailable;
   }
+  self->requesting[index] = TRUE;
+  GST_OBJECT_UNLOCK (element);
 
+  if (!name) {
+    g_snprintf (generated_name, sizeof (generated_name), "sink_%u", index);
+    name = generated_name;
+  }
   pad = parent_class->request_new_pad (element, template, name, caps);
+  GST_OBJECT_LOCK (element);
+  self->requesting[index] = FALSE;
+  GST_OBJECT_UNLOCK (element);
   if (pad) {
     g_object_set (pad, "zorder", index, NULL);
     gst_child_proxy_child_added (GST_CHILD_PROXY (self), G_OBJECT (pad),
         GST_OBJECT_NAME (pad));
   }
-
-out:
-  g_mutex_unlock (&self->lock);
-  if (!pad)
-    GST_WARNING_OBJECT (self, "v1 accepts only request pads sink_0 and sink_1");
   return pad;
+
+unavailable:
+  GST_OBJECT_UNLOCK (element);
+  GST_WARNING_OBJECT (self, "v1 accepts only request pads sink_0 and sink_1");
+  return NULL;
 }
 
 static void
@@ -1164,12 +1201,13 @@ gst_rga_compositor_release_pad (GstElement * element, GstPad * pad)
 {
   GstRgaCompositor *self = GST_RGA_COMPOSITOR (element);
 
-  g_mutex_lock (&self->lock);
   gst_child_proxy_child_removed (GST_CHILD_PROXY (self), G_OBJECT (pad),
       GST_OBJECT_NAME (pad));
+#ifdef RGA_COMPOSITOR_CHECK
+  rgacompositor_releasing (element);
+#endif
   GST_ELEMENT_CLASS (gst_rga_compositor_parent_class)->release_pad (element,
       pad);
-  g_mutex_unlock (&self->lock);
 }
 
 static GObject *
@@ -1321,12 +1359,17 @@ void
 gst_rga_compositor_set_allocator_for_test (GstRgaCompositor * self,
     GstAllocator * allocator)
 {
+  GstAllocator *old;
+
   g_return_if_fail (GST_IS_RGA_COMPOSITOR (self));
   g_return_if_fail (allocator == NULL || GST_IS_DMABUF_ALLOCATOR (allocator));
+  if (allocator)
+    gst_object_ref (allocator);
   g_mutex_lock (&self->lock);
-  gst_object_replace ((GstObject **) & self->allocator,
-      (GstObject *) allocator);
+  old = self->allocator;
+  self->allocator = allocator;
   g_mutex_unlock (&self->lock);
+  gst_clear_object (&old);
 }
 
 static void

@@ -681,6 +681,369 @@ GST_START_TEST (test_named_and_custom_layouts_obey_pat_no_scaling_contract)
 }
 GST_END_TEST;
 
+extern GMutex *rgacompositor_layout_mutex (GstElement * element);
+
+static gpointer
+try_layout_mutex (gpointer data)
+{
+  GMutex *lock = data;
+
+  if (!g_mutex_trylock (lock))
+    return NULL;
+  g_mutex_unlock (lock);
+  return lock;
+}
+
+/* A separate thread can try the mutex even if this thread owns it. Never
+ * wait for the mutex: on the old path that would deadlock the test. */
+static gboolean
+layout_available (GstElement * element)
+{
+  GMutex *lock = rgacompositor_layout_mutex (element);
+  GThread *reader = g_thread_new ("layout-reader", try_layout_mutex, lock);
+
+  return g_thread_join (reader) == lock;
+}
+
+typedef struct _LayoutEdit LayoutEdit;
+
+struct _LayoutEdit
+{
+  GstElement *element;
+  GstPad *primary;
+  GstPad *inset;
+  GThread *tester;
+  GMutex *lock;
+  void (*write) (LayoutEdit * edit);
+};
+
+static LayoutEdit *live_edit;
+
+/* Run write once, when any thread but the tester next drops lock. */
+static void
+arm_live_edit (LayoutEdit * edit, GMutex * lock,
+    void (*write) (LayoutEdit * edit))
+{
+  edit->lock = lock;
+  edit->write = write;
+  g_atomic_pointer_set (&live_edit, edit);
+}
+
+/* GNU ld also matches the shared libraries against the wrapped name, so it
+ * cannot stay hidden. The libraries still call GLib directly. */
+void __real_g_mutex_unlock (GMutex * mutex);
+void __wrap_g_mutex_unlock (GMutex * mutex)
+    __attribute__ ((visibility ("default")));
+
+/* The linker sends every g_mutex_unlock() of this check here, including the
+ * element's GST_OBJECT_UNLOCK(). A writer can get in wherever the reader drops
+ * a lock, so the edit runs there in full. No marker in the reader is needed. */
+void
+__wrap_g_mutex_unlock (GMutex * mutex)
+{
+  LayoutEdit *edit = g_atomic_pointer_get (&live_edit);
+
+  __real_g_mutex_unlock (mutex);
+  if (edit && edit->lock == mutex && edit->tester != g_thread_self () &&
+      g_atomic_pointer_compare_and_exchange (&live_edit, edit, NULL))
+    edit->write (edit);
+}
+
+/* All four fields change, so a frame that mixes old and new fields differs
+ * from both rectangles. */
+static const im_rect small_inset = { 1440, 540, 480, 270 };
+static const im_rect large_inset = { 480, 0, 1440, 1080 };
+static const im_rect wide_inset = { 480, 0, 1440, 540 };
+static const im_rect preset_inset = { 864, 54, 960, 540 };
+
+static void
+set_rectangle (GstPad * pad, im_rect rect)
+{
+  g_object_set (pad, "xpos", rect.x, "ypos", rect.y, "width", rect.width,
+      "height", rect.height, NULL);
+}
+
+/* Move, then grow. Every stored rectangle fits. */
+static void
+resize_inset (LayoutEdit * edit)
+{
+  set_rectangle (edit->inset, large_inset);
+}
+
+static void
+publish_custom (LayoutEdit * edit)
+{
+  g_object_set (edit->element, "layout",
+      GST_RGA_COMPOSITOR_LAYOUT_CUSTOM, NULL);
+}
+
+/* Fill both rectangles, then switch as soon as the layout lock is free. */
+static void
+enter_custom (LayoutEdit * edit)
+{
+  set_rectangle (edit->primary, (im_rect) { 0, 0, 1920, 1080 });
+  set_rectangle (edit->inset, wide_inset);
+  if (layout_available (edit->element))
+    publish_custom (edit);
+  else
+    arm_live_edit (edit, rgacompositor_layout_mutex (edit->element),
+        publish_custom);
+}
+
+/* A preset ignores the rectangles, so this one may stop fitting. */
+static void
+leave_custom (LayoutEdit * edit)
+{
+  g_object_set (edit->element, "layout",
+      GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT, NULL);
+  g_object_set (edit->inset, "width", 1440, NULL);
+}
+
+static GstPadProbeReturn
+capture_output (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  (void) pad;
+  g_async_queue_push (data, gst_buffer_ref (GST_PAD_PROBE_INFO_BUFFER (info)));
+  return GST_PAD_PROBE_OK;
+}
+
+static void
+push_layout_pair (TestHarness * test, GstClockTime pts)
+{
+  GstBuffer *primary = new_nv12_buffer (1920, 1080);
+  GstBuffer *secondary = new_bgra_buffer (1920, 1080);
+
+  GST_BUFFER_PTS (primary) = GST_BUFFER_PTS (secondary) = pts;
+  fail_unless_equals_int (gst_harness_push (test->primary, primary), GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (test->secondary, secondary),
+      GST_FLOW_OK);
+}
+
+static void
+check_live_edit (void (*write) (LayoutEdit * edit), im_rect before,
+    im_rect after)
+{
+  FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+    .composite_result = IM_STATUS_SUCCESS };
+  TestHarness test = test_harness_new (&fake, TRUE);
+  GstElement *element = test.output->element;
+  LayoutEdit edit = {
+    .element = element,
+    .primary = gst_element_get_static_pad (element, "sink_0"),
+    .inset = gst_element_get_static_pad (element, "sink_1"),
+    .tester = g_thread_self (),
+  };
+  GAsyncQueue *outputs = g_async_queue_new ();
+  GstBus *bus = gst_bus_new ();
+  guint frame;
+
+  gst_element_set_bus (element, bus);
+  gst_pad_add_probe (test.output->sinkpad, GST_PAD_PROBE_TYPE_BUFFER,
+      capture_output, outputs, NULL);
+  if (write != enter_custom) {
+    set_rectangle (edit.primary, (im_rect) { 0, 0, 1920, 1080 });
+    set_rectangle (edit.inset, before);
+    g_object_set (element, "layout", GST_RGA_COMPOSITOR_LAYOUT_CUSTOM, NULL);
+  }
+
+  /* Negotiation also takes these locks. Let frame 0 finish it, edit inside
+   * frame 1's snapshot, then expect the new geometry in frame 2. */
+  for (frame = 0; frame < 3; frame++) {
+    GstMppRgaIm2dRequest *blend = &fake.last_composite.transform;
+    im_rect expected = frame < 2 ? before : after;
+    GstBuffer *output;
+    guint64 dropped, rejected;
+
+    if (frame == 1)
+      arm_live_edit (&edit, write == leave_custom ?
+          rgacompositor_layout_mutex (element) :
+          GST_OBJECT_GET_LOCK (edit.inset), write);
+    push_layout_pair (&test, frame * GST_SECOND / 30);
+    output = g_async_queue_timeout_pop (outputs, 5 * G_USEC_PER_SEC);
+    g_object_get (element, "conversion-dropped-frames", &dropped,
+        "layout-rejections", &rejected, NULL);
+    if (!output) {
+      GstMessage *message = gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR);
+      GError *error = NULL;
+
+      fail_unless (message != NULL, "no output or bus error");
+      gst_message_parse_error (message, &error, NULL);
+      fail ("valid edit: %s (rejected=%" G_GUINT64_FORMAT
+          ", dropped=%" G_GUINT64_FORMAT ", copies=%u, blends=%u, outputs=%u)",
+          error->message, rejected, dropped, fake.process_calls,
+          fake.composite_calls, gst_harness_buffers_received (test.output));
+    }
+    fail_unless (g_atomic_pointer_get (&live_edit) == NULL,
+        "the snapshot never took the lock that guards this edit");
+    fail_unless_equals_uint64 (rejected, 0);
+    fail_unless_equals_uint64 (dropped, 0);
+    fail_unless (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR) == NULL);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (output), frame * GST_SECOND / 30);
+    fail_unless_equals_int (fake.composite_calls, frame + 1);
+    fail_unless_equals_int (blend->dst_x, expected.x);
+    fail_unless_equals_int (blend->dst_y, expected.y);
+    fail_unless_equals_int (blend->dst_rect_width, expected.width);
+    fail_unless_equals_int (blend->dst_rect_height, expected.height);
+    fail_unless_equals_int (fake.last_process.dst_rect_width, expected.width);
+    fail_unless_equals_int (fake.last_process.dst_rect_height, expected.height);
+    gst_buffer_unref (output);
+  }
+  gst_object_unref (edit.primary);
+  gst_object_unref (edit.inset);
+  test_harness_clear (&test);
+  gst_object_unref (bus);
+  g_async_queue_unref (outputs);
+}
+
+void
+rgacompositor_releasing (GstElement * element)
+{
+  gboolean *available = g_object_get_data (G_OBJECT (element), "check-release");
+
+  if (available)
+    *available = layout_available (element);
+}
+
+GST_START_TEST (test_release_enters_parent_without_layout_lock)
+{
+  GstElement *element = g_object_new (GST_TYPE_RGA_COMPOSITOR, NULL);
+  GstPad *pad = gst_element_request_pad_simple (element, "sink_0");
+  gboolean available = FALSE;
+
+  fail_unless (pad != NULL);
+  g_object_set_data (G_OBJECT (element), "check-release", &available);
+  gst_element_release_request_pad (element, pad);
+  fail_unless (available, "layout mutex held entering parent pad release");
+  gst_object_unref (pad);
+  gst_object_unref (element);
+}
+GST_END_TEST;
+
+static void
+read_layout_on_pad_change (GstChildProxy * proxy, GObject * child,
+    const gchar * name, guint * calls)
+{
+  GstRgaCompositorLayout layout;
+
+  (void) child;
+  (void) name;
+  fail_unless (layout_available (GST_ELEMENT (proxy)),
+      "layout mutex held during child notification");
+  g_object_get (proxy, "layout", &layout, NULL);
+  fail_unless_equals_int (layout, GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT);
+  (*calls)++;
+}
+
+GST_START_TEST (test_pad_notifications_can_read_layout)
+{
+  GstElement *element = g_object_new (GST_TYPE_RGA_COMPOSITOR, NULL);
+  GstPad *pad;
+  guint calls = 0;
+
+  g_signal_connect (element, "child-added",
+      G_CALLBACK (read_layout_on_pad_change), &calls);
+  g_signal_connect (element, "child-removed",
+      G_CALLBACK (read_layout_on_pad_change), &calls);
+  pad = gst_element_request_pad_simple (element, "sink_0");
+  fail_unless (pad != NULL);
+  fail_unless_equals_int (calls, 1);
+  gst_element_release_request_pad (element, pad);
+  fail_unless_equals_int (calls, 2);
+  gst_object_unref (pad);
+  gst_object_unref (element);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_custom_resize_keeps_sampled_rectangle)
+{
+  check_live_edit (resize_inset, small_inset, large_inset);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_preset_keeps_sampled_layout_until_custom)
+{
+  check_live_edit (enter_custom, preset_inset, wide_inset);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_leaving_custom_keeps_sampled_rectangle)
+{
+  check_live_edit (leave_custom, small_inset, preset_inset);
+}
+GST_END_TEST;
+
+/* One getter per field, as the compositor used to read. Each drops the lock. */
+static gpointer
+read_in_pieces (gpointer data)
+{
+  LayoutEdit *edit = data;
+  im_rect *read = g_new0 (im_rect, 1);
+
+  g_object_get (edit->inset, "xpos", &read->x, "width", &read->width, NULL);
+  return read;
+}
+
+/* Proves that the live edit above lands inside a split read. */
+GST_START_TEST (test_live_edit_tears_a_split_read)
+{
+  GstElement *element = g_object_new (GST_TYPE_RGA_COMPOSITOR, NULL);
+  LayoutEdit edit = {
+    .inset = gst_element_request_pad_simple (element, "sink_1"),
+    .tester = g_thread_self (),
+  };
+  im_rect *read;
+
+  fail_unless (edit.inset != NULL);
+  set_rectangle (edit.inset, small_inset);
+  arm_live_edit (&edit, GST_OBJECT_GET_LOCK (edit.inset), resize_inset);
+  read = g_thread_join (g_thread_new ("split-reader", read_in_pieces, &edit));
+  fail_unless_equals_int (read->x, small_inset.x);
+  fail_unless_equals_int (read->width, large_inset.width);
+  g_free (read);
+  gst_element_release_request_pad (element, edit.inset);
+  gst_object_unref (edit.inset);
+  gst_object_unref (element);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_invalid_custom_rectangle_still_fails)
+{
+  FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+    .composite_result = IM_STATUS_SUCCESS };
+  TestHarness test = test_harness_new (&fake, TRUE);
+  GstElement *element = test.output->element;
+  GstPad *primary = gst_element_get_static_pad (element, "sink_0");
+  GstPad *inset = gst_element_get_static_pad (element, "sink_1");
+  GstBus *bus = gst_bus_new ();
+  GstMessage *message;
+  GError *error = NULL;
+  guint64 dropped, rejected;
+
+  gst_element_set_bus (element, bus);
+  g_object_set (primary, "width", 1920, "height", 1080, NULL);
+  g_object_set (inset, "xpos", 1440, "width", 1440, "height", 540, NULL);
+  g_object_set (element, "layout", GST_RGA_COMPOSITOR_LAYOUT_CUSTOM, NULL);
+  push_layout_pair (&test, 0);
+  message = pop_error (bus);
+  gst_message_parse_error (message, &error, NULL);
+  fail_unless (g_error_matches (error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION));
+  fail_unless (strstr (error->message, "rectangle falls outside") != NULL);
+  g_object_get (element, "conversion-dropped-frames", &dropped,
+      "layout-rejections", &rejected, NULL);
+  fail_unless_equals_uint64 (rejected, 1);
+  fail_unless_equals_uint64 (dropped, 1);
+  fail_unless_equals_int (fake.process_calls, 0);
+  fail_unless_equals_int (fake.composite_calls, 0);
+  fail_unless (gst_harness_try_pull (test.output) == NULL);
+  g_clear_error (&error);
+  gst_message_unref (message);
+  gst_object_unref (primary);
+  gst_object_unref (inset);
+  test_harness_clear (&test);
+  gst_object_unref (bus);
+}
+GST_END_TEST;
+
 GST_START_TEST (test_overlay_pool_reused_resized_and_released_on_stop)
 {
   FakeRga fake = {.available = TRUE, .submit_im2d = TRUE};
@@ -1226,6 +1589,13 @@ rgacompositor_suite (void)
   TCase *test_case = tcase_create ("element");
 
   tcase_set_timeout (test_case, 30);
+  tcase_add_test (test_case, test_release_enters_parent_without_layout_lock);
+  tcase_add_test (test_case, test_pad_notifications_can_read_layout);
+  tcase_add_test (test_case, test_custom_resize_keeps_sampled_rectangle);
+  tcase_add_test (test_case, test_preset_keeps_sampled_layout_until_custom);
+  tcase_add_test (test_case, test_leaving_custom_keeps_sampled_rectangle);
+  tcase_add_test (test_case, test_live_edit_tears_a_split_read);
+  tcase_add_test (test_case, test_invalid_custom_rectangle_still_fails);
   tcase_add_test (test_case,
       test_primary_starting_after_secondary_does_not_fail_negotiation);
   tcase_add_test (test_case, test_no_primary_never_allocates_unwritten_output);
