@@ -1491,7 +1491,12 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (mpp_frame_get_info_change (mframe)) {
-    self->mpi->control (self->mpp_ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL);
+    if (self->mpi->control (self->mpp_ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL)) {
+      self->task_ret = GST_FLOW_ERROR;
+      GST_ELEMENT_ERROR (self, STREAM, DECODE,
+          ("Failed to acknowledge decoder size change"), (NULL));
+      goto out;
+    }
     /* A held picture has the old size, and MPP may still read it for the next
      * one (VP9 predicts across sizes). So the new caps wait for that one. */
     if (self->ready_frames)
@@ -1715,6 +1720,11 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   }
 
   if (G_UNLIKELY (!GST_MPP_DEC_TASK_STARTED (decoder))) {
+    if (self->task_ret != GST_FLOW_OK) {
+      gst_video_decoder_release_frame (decoder, frame);
+      GST_MPP_DEC_UNLOCK (decoder);
+      return self->task_ret;
+    }
     if (klass->startup && !klass->startup (decoder))
       goto not_negotiated;
 

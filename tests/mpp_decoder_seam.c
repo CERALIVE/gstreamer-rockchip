@@ -462,12 +462,12 @@ reclaim_mock_packets (void)
   g_assert_cmpuint (mpp_mock_dec_live_output_buffers (), ==, 0);
 }
 
-/* Disarm first so the element can drain, tear down, and only then reclaim. */
+/* Disarming a live output poll returns MPP_NOK, a real decoder error. */
 static void
 stop_decoder (GstHarness * h)
 {
-  mpp_mock_dec_disarm ();
   gst_harness_teardown (h);
+  mpp_mock_dec_disarm ();
   reclaim_mock_packets ();
 }
 
@@ -2330,6 +2330,45 @@ check_rejected_compression (void)
 }
 
 static void
+check_output_failure (gboolean ready)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = gst_bus_new ();
+  GstMessage *message;
+  GError *error = NULL;
+
+  gst_element_set_bus (h->element, bus);
+  mpp_mock_dec_set_next_output_result (MPP_ERR_TIMEOUT);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  g_assert_null (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR));
+  if (ready) {
+    mpp_mock_dec_set_output_paused (TRUE);
+    mpp_mock_dec_plan_size (1, 640, 480);
+    mpp_mock_dec_fail_next_ready ();
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+    mpp_mock_dec_set_output_paused (FALSE);
+  } else {
+    mpp_mock_dec_set_next_output_result (MPP_ERR_INIT);
+  }
+  message = gst_bus_timed_pop_filtered (bus, GST_SECOND, GST_MESSAGE_ERROR);
+  g_assert_nonnull (message);
+  gst_message_parse_error (message, &error, NULL);
+  g_assert_error (error, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE);
+  g_clear_error (&error);
+  gst_message_unref (message);
+  wait_for_decoder_pause (h);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (2)), ==, GST_FLOW_ERROR);
+  g_assert_cmpint (gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (h->element)),
+      ==, GST_TASK_PAUSED);
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_ERROR);
+  g_assert_cmpuint (mpp_mock_dec_outputs (), ==, 1);
+  gst_element_set_bus (h->element, NULL);
+  gst_object_unref (bus);
+  stop_decoder (h);
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -2395,6 +2434,8 @@ main (int argc, char **argv)
   check_group_detach (FALSE);
   check_group_detach (TRUE);
   check_rejected_compression ();
+  check_output_failure (TRUE);
+  check_output_failure (FALSE);
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();

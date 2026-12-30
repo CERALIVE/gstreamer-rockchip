@@ -253,15 +253,36 @@ gst_mpp_video_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
   GstMppVideoDec *self = GST_MPP_VIDEO_DEC (decoder);
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   MppFrame mframe = NULL;
+  MPP_RET ret;
+  gint generation = g_atomic_int_get (&mppdec->reset_generation);
 
   if (self->poll_timeout != timeout_ms) {
+    ret = mppdec->mpi->control (mppdec->mpp_ctx, MPP_SET_OUTPUT_TIMEOUT,
+        &timeout_ms);
+    if (ret != MPP_OK)
+      goto failed;
     self->poll_timeout = timeout_ms;
-    mppdec->mpi->control (mppdec->mpp_ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout_ms);
   }
 
-  mppdec->mpi->decode_get_frame (mppdec->mpp_ctx, &mframe);
+  ret = mppdec->mpi->decode_get_frame (mppdec->mpp_ctx, &mframe);
+  if (ret == MPP_OK)
+    return mframe;
+  if (mframe)
+    mpp_frame_deinit (&mframe);
+  if (ret == MPP_ERR_TIMEOUT)
+    return NULL;
 
-  return mframe;
+failed:
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  if (generation == g_atomic_int_get (&mppdec->reset_generation) &&
+      (!g_atomic_int_get (&mppdec->flushing) || mppdec->draining)) {
+    mppdec->task_ret = GST_FLOW_ERROR;
+    GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
+        ("Failed to get decoder output"), ("MPP result %d", ret));
+    gst_pad_pause_task (decoder->srcpad);
+  }
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  return NULL;
 }
 
 static gboolean
