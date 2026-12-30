@@ -2161,6 +2161,38 @@ check_picture_eos (guint count)
 }
 
 static void
+check_close_timestamps (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstClockTime first = input_pts (1);
+  GstClockTime later = first + 3 * GST_MSECOND;
+  guint i;
+
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_set_output_paused (TRUE);
+  mpp_mock_dec_plan_output (0, -1, 1);
+  mpp_mock_dec_plan_output (1, first + GST_MSECOND, 2);
+  mpp_mock_dec_plan_output (2, later, 3);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_cmpint (gst_harness_push (h, make_sized_input_buffer (64, later)),
+      ==, GST_FLOW_OK);
+  g_assert_cmpint (gst_harness_push (h, make_sized_input_buffer (64, first)),
+      ==, GST_FLOW_OK);
+  mpp_mock_dec_set_output_paused (FALSE);
+  g_assert_true (wait_for_accounted_outputs (3));
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < 3; i++) {
+    GstBuffer *out = gst_harness_try_pull (h);
+    g_assert_nonnull (out);
+    g_assert_cmpuint (output_identity (out), ==, i + 1);
+    g_assert_cmpuint (GST_BUFFER_PTS (out), ==, i == 2 ? later : input_pts (i));
+    gst_buffer_unref (out);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -2171,6 +2203,7 @@ run_accounting_tests (void)
   test_missing_mpp_pts_keeps_picture_order (TRUE);
   test_missing_mpp_pts_keeps_picture_order (FALSE);
   test_reordered_mixed_pts_output_identity ();
+  check_close_timestamps ();
 }
 
 int
