@@ -1112,25 +1112,21 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
 
   if (!properties.bps || properties.rc_mode == MPP_ENC_RC_MODE_FIXQP) {
     /* BPS settings are ignored */
-  } else if (properties.rc_mode == MPP_ENC_RC_MODE_CBR) {
-    /* CBR mode has narrow bound */
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_target", properties.bps);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", properties.bps_max ?
-        (gint) properties.bps_max :
-        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16));
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_min", properties.bps_min ?
-        (gint) properties.bps_min :
-        gst_mpp_enc_scale_bitrate (properties.bps, 15, 16));
   } else {
-    /* MPP_ENC_RC_MODE_VBR/MPP_ENC_RC_MODE_AVBR */
-    /* VBR mode has wide bound */
+    const gint max_peak = 100 * 1024 * 1024 - 1;
+    gint peak = properties.bps_max ? (gint) properties.bps_max :
+        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16);
+    guint min_ratio = properties.rc_mode == MPP_ENC_RC_MODE_CBR ? 15 : 1;
+
+    /* MPP 1.1.0 restores all three rates if the peak exceeds its limit. */
+    if (properties.bps <= (guint) max_peak)
+      peak = MIN (peak, max_peak);
+
     gst_mpp_enc_cfg_set_s32 (self, "rc:bps_target", properties.bps);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", properties.bps_max ?
-        (gint) properties.bps_max :
-        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16));
+    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", peak);
     gst_mpp_enc_cfg_set_s32 (self, "rc:bps_min", properties.bps_min ?
         (gint) properties.bps_min :
-        gst_mpp_enc_scale_bitrate (properties.bps, 1, 16));
+        gst_mpp_enc_scale_bitrate (properties.bps, min_ratio, 16));
   }
 
   /* Output framerate (for runtime decimation) */
