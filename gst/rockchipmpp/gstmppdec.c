@@ -687,7 +687,8 @@ gst_mpp_dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     if (gst_caps_is_strictly_equal (self->input_state->caps, state->caps))
       return TRUE;
 
-    gst_mpp_dec_reset (decoder, TRUE, FALSE);
+    if (gst_mpp_dec_reset (decoder, TRUE, FALSE) != GST_FLOW_OK)
+      return FALSE;
 
     /* Clear cached buffers when format info changed */
     if (!gst_mpp_dec_clear_allocator (decoder))

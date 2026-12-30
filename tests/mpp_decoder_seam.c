@@ -2368,6 +2368,77 @@ check_output_failure (gboolean ready)
   stop_decoder (h);
 }
 
+static gpointer
+change_format_thread (gpointer data)
+{
+  DecoderFinishCall *call = data;
+  GstMppDec *dec = (GstMppDec *) call->h->element;
+  GstCaps *caps = gst_caps_copy (dec->input_state->caps);
+
+  gst_caps_set_simple (caps, "width", G_TYPE_INT, 640, NULL);
+  call->result = gst_pad_send_event (GST_VIDEO_DECODER_SINK_PAD (dec),
+      gst_event_new_caps (caps)) ? GST_FLOW_OK : GST_FLOW_NOT_NEGOTIATED;
+  gst_caps_unref (caps);
+  g_atomic_int_set (&call->done, TRUE);
+  return NULL;
+}
+
+static void
+check_slow_format_drain (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+  GstBuffer *out;
+
+  mpp_mock_dec_set_output_buffers (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  thread = g_thread_new ("change-format", change_format_thread, &call);
+  wait_for_put (1);
+  g_assert_false (completed (&call, G_USEC_PER_SEC));
+  mpp_mock_dec_set_put_result (0, MPP_OK);
+  g_assert_true (completed (&call, G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+  out = gst_harness_try_pull (h);
+  g_assert_nonnull (out);
+  g_assert_cmpuint (output_identity (out), ==, 1);
+  gst_buffer_unref (out);
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
+check_failed_format_drain (gboolean jpeg)
+{
+  GstHarness *h = jpeg ? start_element_with_caps ("mppjpegdec", JPEG_CAPS) :
+      start_decoder (FALSE);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  GstPad *sink = GST_VIDEO_DECODER_SINK_PAD (h->element);
+  GstCaps *original, *replacement;
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  original = gst_caps_ref (dec->input_state->caps);
+  replacement = gst_caps_copy (original);
+  gst_caps_set_simple (replacement, "width", G_TYPE_INT, 640, NULL);
+  if (jpeg)
+    mpp_mock_jpeg_set_input_poll_result (MPP_ERR_INIT);
+  else
+    mpp_mock_dec_set_put_result (0, MPP_NOK);
+  g_assert_false (gst_pad_send_event (sink, gst_event_new_caps (replacement)));
+  g_assert_true (gst_caps_is_equal (dec->input_state->caps, original));
+  g_assert_nonnull (dec->allocator);
+  mpp_mock_dec_set_put_result (0, MPP_OK);
+  mpp_mock_jpeg_set_input_poll_result (MPP_OK);
+  g_assert_true (gst_pad_send_event (sink, gst_event_new_caps (replacement)));
+  g_assert_true (gst_caps_is_equal (dec->input_state->caps, replacement));
+  gst_caps_unref (original);
+  gst_caps_unref (replacement);
+  stop_decoder (h);
+}
+
 static void
 run_accounting_tests (void)
 {
@@ -2436,6 +2507,9 @@ main (int argc, char **argv)
   check_rejected_compression ();
   check_output_failure (TRUE);
   check_output_failure (FALSE);
+  check_failed_format_drain (FALSE);
+  check_failed_format_drain (TRUE);
+  check_slow_format_drain ();
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();
