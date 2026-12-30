@@ -80,6 +80,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Test required Build Check summary
+        run: ruby ci/build-check.test.rb
+
       # The values reach the build job as OUTPUTS, never `$GITHUB_ENV`. GitHub
       # selects a job's `container:` before that job's first step runs, so a
       # same-job export is structurally too late to name the image — which is
@@ -291,10 +294,51 @@ jobs:
             echo "- RGA build inputs: R1 1.10.5 headers; ${{ matrix.suite == 'bookworm' && 'legacy Radxa 2.2.0-1 runtime (GStreamer 1.22 portability, not R1 runtime support)' || 'CeraLive R1 1.10.5+ceralive.1 runtime' }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The one check a branch-protection rule can require. It runs on every event,
-  # including a docs-only pull request where every gate above skipped, and goes
-  # red whenever a dependency failed or was cancelled. A SKIPPED dependency is a
-  # pass — that is the whole point of the gating above.
+  # Independent jobs, not a matrix: the summary must see both results.
+  asan: &sanitizer
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:trixie-slim
+    timeout-minutes: 10
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+    steps:
+      - name: Install base tooling
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git jq shellcheck
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Trixie dependencies
+        env:
+          RGA_COMPAT_SUITE: ''
+        run: bash ci/install-build-deps.sh
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-trixie-arm64-${{ github.job }}-${{ github.sha }}
+          restore-keys: ccache-trixie-arm64-${{ github.job }}-
+      - name: Run instrumented C tests
+        run: |
+          shellcheck ci/sanitize.sh
+          if [[ "$GITHUB_JOB" == tsan ]]; then
+            shellcheck ci/tsan-glib.test.sh ci/tsan-harness.test.sh
+            bash ci/tsan-harness.test.sh
+          fi
+          CC="ccache gcc" bash ci/sanitize.sh "$GITHUB_JOB"
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-trixie-arm64-${{ github.job }}-${{ github.sha }}
+
+  tsan: *sanitizer
+
+  # Only an affirmative docs-only classification permits skipped gates.
   build-check-summary:
     name: Build Check summary
     if: always()
@@ -302,20 +346,20 @@ jobs:
       - changes
       - resolve-suite
       - build
+      - asan
+      - tsan
     runs-on: ubuntu-latest
     steps:
-      - name: Fail if any dependency failed or was cancelled
+      - name: Require successful gates on code changes
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          echo "dependency results: ${RESULTS}"
-          for result in ${RESULTS}; do
-            case "${result}" in
-              failure|cancelled)
-                echo "::error::a required job reported '${result}'"
-                exit 1
-                ;;
-            esac
-          done
-          echo "every dependency succeeded or was skipped"
+          jq 'map_values(.result)' <<< "$NEEDS"
+          jq -e '
+            .changes.outputs.code as $code |
+            .changes.result == "success" and
+            has("resolve-suite") and has("build") and has("asan") and has("tsan") and
+            ($code == "true" or $code == "false") and
+            all(.[]; .result == "success" or ($code == "false" and .result == "skipped"))
+          ' <<< "$NEEDS"

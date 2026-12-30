@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Exercise the scheduler with Check's listing and result formats, including
+# a new case beyond the original 44 and misleading successful exits.
+set -euo pipefail
+
+before=test_stop_retains_never_signalled_frame_past_error_deadline
+solo=test_stop_escape_reaps_after_element_finalization
+after=test_stop_escape_keeps_inflight_submit_alive
+loop=test_error_fence_reclaims_quarantine_without_early_release
+
+if [[ ${1:-} == fixture && $fault == rga_* ]]; then
+  if [[ ${2:-} == --list-tests ]]; then
+    names=(test_{1..152} "$before" "$solo" "$after" test_{156..163} "$loop")
+    case "$fault" in
+      rga_short) unset 'names[0]' ;;
+      rga_duplicate) names[0]=$solo ;;
+      rga_no_split) names[153]=test_other ;;
+      rga_moved_split) names[152]=$solo; names[153]=$before ;;
+      rga_no_loop) names[163]=test_other ;;
+      rga_malformed) names[0]='test_*' ;;
+      rga_extra) names=(test_new "${names[@]}") ;;
+      rga_list_error) exit 66 ;;
+    esac
+    printf 'Test: %s\n' "${names[@]}"
+    echo 'Running suite(s): rgaconvert'
+    echo '100%: Checks: 0, Failures: 0, Errors: 0'
+    echo 'Check suite rgaconvert ran in 0.000s (tests failed: 0)'
+    exit 0
+  fi
+
+  [[ -n ${GST_CHECKS:-} ]] || { echo 'unsplit converter' >&2; exit 124; }
+  printf '%s\n' "$GST_CHECKS" >> dispatched
+  IFS=, read -ra names <<< "$GST_CHECKS"
+  if [[ $GST_CHECKS == "$solo" && $fault == rga_*timeout ]]; then exec tail -f /dev/null; fi
+  records=()
+  for name in "${names[@]}"; do
+    records+=("$name:0")
+    if [[ $name == "$loop" ]]; then records+=("$name:1"); fi
+  done
+  if [[ ${names[0]} == "$after" ]]; then
+    case "$fault" in
+      rga_missing) unset 'records[2]' ;;
+      rga_duplicate_result) records[1]=${records[0]} ;;
+      rga_reordered) records[1]=test_157:0; records[2]=test_156:0 ;;
+      rga_missing_loop) unset 'records[-1]' ;;
+      rga_wrong_loop) records[-1]=$loop:0 ;;
+      rga_reversed_loop) records[-2]=$loop:1; records[-1]=$loop:0 ;;
+      rga_bad_record) records[0]+=:unexpected ;;
+      rga_no_log) exit 0 ;;
+    esac
+  fi
+  {
+    echo 'Running suite rgaconvert'
+    printf '../tests/check/rgaconvert.c:123:P:element:%s: Passed\n' "${records[@]}"
+    echo 'Results for all suites run:'
+    echo "100%: Checks: ${#records[@]}, Failures: 0, Errors: 0"
+  } > "$CK_LOG_FILE_NAME"
+  if [[ $fault == rga_bad_summary ]]; then echo '100%: Checks: 0' >> "$CK_LOG_FILE_NAME"; fi
+  if [[ $fault == rga_asan_error && $GST_CHECKS == "$solo" ]]; then exit 65; fi
+  if [[ $fault == rga_late_error && $GST_CHECKS == "$solo" ]]; then exit 66; fi
+  exit 0
+fi
+
+if [[ ${1:-} == fixture ]]; then
+  if [[ ${2:-} == --list-tests ]]; then
+    printf 'Test: test_%s\n' {1..24}
+    case "$fault" in
+      short) printf 'Test: test_%s\n' {25..43} ;;
+      empty) ;;
+      duplicate|malformed)
+        printf 'Test: test_%s\n' {25..44}
+        if [[ $fault == duplicate ]]; then echo 'Test: test_1'; else echo 'Test: test_*'; fi
+        ;;
+      list_error) exit 66 ;;
+      *) printf 'Test: test_%s\n' {25..45} ;;
+    esac
+    echo 'Running suite(s): rockchipmpp'
+    echo '100%: Checks: 0, Failures: 0, Errors: 0'
+    echo 'Check suite mpp_gstharness ran in 0.000s (tests failed: 0)'
+    exit 0
+  fi
+
+  [[ -n ${GST_CHECKS:-} ]] || { echo 'unsplit harness' >&2; exit 124; }
+  printf '%s\n' "$GST_CHECKS" >> dispatched
+  IFS=, read -ra names <<< "$GST_CHECKS"
+  if [[ ${names[0]} == test_25 ]]; then
+    case "$fault" in
+      missing) unset 'names[20]' ;;
+      overlap) names[0]=test_1 ;;
+      repeated) names[0]=test_26 ;;
+      bad_record) names[0]='test_25:unexpected' ;;
+      no_log) exit 0 ;;
+      empty_log) : > "$CK_LOG_FILE_NAME"; exit 0 ;;
+      timeout) exec tail -f /dev/null ;;
+    esac
+  fi
+  {
+    echo 'Running suite rockchipmpp'
+    printf '../tests/mpp_gstharness.c:123:P:caps:%s:0: Passed\n' "${names[@]}"
+    echo 'Results for all suites run:'
+    echo "100%: Checks: ${#names[@]}, Failures: 0, Errors: 0"
+  } > "$CK_LOG_FILE_NAME"
+  if [[ $fault == late_error ]]; then exit 66; fi
+  exit 0
+fi
+
+here=$(cd "$(dirname "$0")" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+cd "$scratch"
+check() {
+  local status=0 name='rockchipmpp GstHarness factories and caps'
+  export fault=$1
+  mkdir "$fault"
+  if [[ $fault == rga_* ]]; then name='rockchiprga rgaconvert negotiation and DMA-BUF transform'; fi
+  if [[ $fault == rga_stale ]]; then : > "$fault/rgaconvert-2.log"; fi
+  if [[ $fault == rga_stale_inventory ]]; then : > "$fault/rgaconvert.executed"; fi
+  (cd "$fault" && bash -c '
+    source "$1/sanitize.sh"
+    run_sanitized_test "$3" "$2" 1 env bash "$1/tsan-harness.test.sh" fixture
+  ' _ "$here" "$name" "${3:-tsan}") > "$fault/output" 2>&1 || status=$?
+  if [[ $status != "$2" ]]; then
+    cat "$fault/output" >&2
+    echo "$fault: expected $2, got $status" >&2
+    exit 1
+  fi
+}
+check complete 0
+{
+  printf 'test_1'
+  printf ',test_%s' {2..24}
+  printf '\ntest_25'
+  printf ',test_%s' {26..45}
+  printf '\n'
+} > expected
+diff -u expected complete/dispatched
+for fault in short empty duplicate malformed; do
+  check "$fault" 1
+  # A later rejection of a bad pass record is not listing validation.
+  [[ ! -e $fault/dispatched ]] || { echo "$fault: dispatched invalid inventory" >&2; exit 1; }
+done
+for fault in missing overlap repeated bad_record no_log empty_log; do
+  check "$fault" 1
+done
+check list_error 66
+check late_error 66
+check timeout 124
+echo 'TSan harness scheduling checks passed'
+
+check rga_complete 0
+check rga_extra 0
+{
+  printf 'test_1'
+  printf ',test_%s' {2..152}
+  printf ',%s\n%s\n%s' "$before" "$solo" "$after"
+  printf ',test_%s' {156..163}
+  printf ',%s\n' "$loop"
+} > expected
+diff -u expected rga_complete/dispatched
+{ printf 'test_new,'; cat expected; } | diff -u - rga_extra/dispatched
+for fault in rga_short rga_duplicate rga_no_split rga_moved_split rga_no_loop \
+    rga_malformed rga_stale_inventory; do
+  check "$fault" 1
+  [[ ! -e $fault/dispatched ]] || { echo "$fault: dispatched invalid inventory" >&2; exit 1; }
+done
+for fault in rga_missing rga_duplicate_result rga_reordered rga_missing_loop \
+    rga_wrong_loop rga_reversed_loop rga_bad_record rga_bad_summary rga_no_log rga_stale; do
+  check "$fault" 1
+done
+check rga_list_error 66
+check rga_late_error 66
+check rga_timeout 124
+echo 'TSan rgaconvert scheduling checks passed'
+
+check rga_asan 0 asan
+diff -u expected rga_asan/dispatched
+check rga_asan_error 65 asan
+check rga_asan_timeout 124 asan
+echo 'ASan rgaconvert scheduling checks passed'
