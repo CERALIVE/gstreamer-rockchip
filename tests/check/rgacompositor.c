@@ -742,14 +742,12 @@ check_live_edit (gboolean from_custom)
     g_object_set (primary, "width", 1920, "height", 1080, NULL);
     g_object_set (inset, "xpos", 1440, "width", 480, "height", 540, NULL);
     g_object_set (element, "layout", GST_RGA_COMPOSITOR_LAYOUT_CUSTOM, NULL);
-    g_object_set_data (G_OBJECT (element), "pause-after-x", inset);
   }
 
   g_object_set_data (G_OBJECT (element), "layout-edit", &edit);
   push_layout_pair (&test, 0);
   fail_unless (g_async_queue_timeout_pop (edit.sampled,
           5 * G_USEC_PER_SEC) == &edit, "no aggregate snapshot");
-  g_object_set_data (G_OBJECT (element), "pause-after-x", NULL);
   if (from_custom) {
     /* Shrink, move, grow. Every stored rectangle fits. */
     g_object_set (inset, "width", 480, NULL);
