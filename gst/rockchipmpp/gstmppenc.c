@@ -793,14 +793,12 @@ gst_mpp_enc_scale_bitrate (guint bps, guint numerator, guint denominator)
 
 /*
  * The encode geometry, output framerate and peak bitrate a codec subclass has
- * to size its declared level against, derived exactly as the config writes
- * below derive them -- same auto-bitrate sentinel, same fps-out decimation,
- * same bps_max fallback -- so a level check cannot disagree with the numbers
- * MPP is actually handed.
+ * to size its declared level against, using the same auto-bitrate sentinel,
+ * fps-out decimation and bps_max fallback as the config writes below.
  *
  * The framerate is reported as the exact rational, not as the rounded integer
  * the automatic bitrate is sized with. Rounding it would hide every violation
- * that sits between two whole framerates, and MPP is given the rational too.
+ * that sits between two whole framerates. Only MPP gets the approximation.
  *
  * A zero bitrate means MPP is given no rate target at all (fixed-QP, or a
  * geometry too incomplete to derive one), so no level's bitrate limit applies.
@@ -820,7 +818,7 @@ gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
   rate->width = GST_VIDEO_INFO_WIDTH (&self->info);
   rate->height = GST_VIDEO_INFO_HEIGHT (&self->info);
 
-  /* Exactly the rc:fps_out_num / rc:fps_out_denorm pair written below. */
+  /* Keep the exact output rate for level checks. */
   if (self->fps_out > 0) {
     rate->fps_n = self->fps_out;
     rate->fps_d = 1;
@@ -978,6 +976,28 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
   return TRUE;
 }
 
+/* MPP multiplies bitrate by denominator in 32 bits: 40 fits 107 Mbps (100 x 17/16). */
+static void
+gst_mpp_enc_rc_fps (gint * num, gint * den)
+{
+  gint64 n = *num, d = *den, best_error = G_MAXINT64;
+  gint q;
+
+  if (d <= 40)
+    return;
+
+  for (q = 1; q <= 40; q++) {
+    gint64 p = MAX (1, (n * q + d / 2) / d);
+    gint64 error = ABS (n * q - p * d);
+
+    if (q == 1 || error * *den < best_error * q) {
+      *num = p;
+      *den = q;
+      best_error = error;
+    }
+  }
+}
+
 gboolean
 gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     GstMppEncSnapshotPropertiesFunc snapshot_codec_properties,
@@ -1118,8 +1138,11 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", properties.fps_out);
     gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", 1);
   } else {
-    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", properties.fps_n);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", properties.fps_d);
+    gint num = properties.fps_n, den = properties.fps_d;
+
+    gst_mpp_enc_rc_fps (&num, &den);
+    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", num);
+    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", den);
   }
 
   /* Frame drop mode */
@@ -1656,6 +1679,7 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   GstVideoCodecState *old_state;
   MppFrameFormat format;
   gint width, height, hstride, vstride, rotation, prop_width, prop_height;
+  gint num, den;
   gboolean arm_afbc;
   gboolean had_old_state;
   gboolean has_colorimetry;
@@ -1785,14 +1809,15 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   gst_mpp_enc_cfg_set_s32 (self, "prep:width", width);
   gst_mpp_enc_cfg_set_s32 (self, "prep:height", height);
 
+  num = GST_VIDEO_INFO_FPS_N (info);
+  den = GST_VIDEO_INFO_FPS_D (info);
+  gst_mpp_enc_rc_fps (&num, &den);
   gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_flex", 0);
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_num", GST_VIDEO_INFO_FPS_N (info));
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_denorm",
-      GST_VIDEO_INFO_FPS_D (info));
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_num", num);
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_denorm", den);
   gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_flex", 0);
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", GST_VIDEO_INFO_FPS_N (info));
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm",
-      GST_VIDEO_INFO_FPS_D (info));
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", num);
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", den);
 
   return gst_mpp_enc_apply_strides (encoder, hstride, vstride);
 }

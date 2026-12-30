@@ -65,7 +65,7 @@ test('rockchipmpp kernel fault bridge correlation and ownership',
   workdir : meson.project_build_root(),
   is_parallel : false)
 
-foreach encoder_test : ['enc-latency', 'enc-restart', 'enc-colorimetry', 'idr-nal', 'enc-teardown', 'enc-fault-bridge']
+foreach encoder_test : ['enc-latency', 'enc-restart', 'enc-colorimetry', 'enc-framerate', 'idr-nal', 'enc-teardown', 'enc-fault-bridge']
   encoder_exe = executable(encoder_test, '../../tests/check/' + encoder_test + '.c',
     c_args : gst_rockchip_args,
     include_directories : configinc,
