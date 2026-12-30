@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../gst/rockchipmpp/gstmpprgabackend.h"
+#include "mock_mpp.h"
 
 void mpp_mock_dec_arm (unsigned width, unsigned height);
 void mpp_mock_dec_disarm (void);
@@ -1965,6 +1966,142 @@ test_size_switch_to_scaled_output_keeps_the_order (void)
 }
 #endif
 
+static gpointer
+push_thread (gpointer data)
+{
+  DecoderFinishCall *call = data;
+  call->result = gst_harness_push (call->h, make_input_buffer (2));
+  g_atomic_int_set (&call->done, TRUE);
+  return NULL;
+}
+
+static gboolean
+completed (DecoderFinishCall * call, gint64 limit)
+{
+  gint64 until = g_get_monotonic_time () + limit;
+  while (!g_atomic_int_get (&call->done) && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  return g_atomic_int_get (&call->done);
+}
+
+static void
+wait_for_put (guint previous)
+{
+  gint64 until = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (mpp_mock_dec_put_calls () <= previous && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_cmpuint (mpp_mock_dec_put_calls (), >, previous);
+}
+
+static GstPadProbeReturn
+block_picture (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  gint *blocked = data;
+  gint64 until = g_get_monotonic_time () + 8 * G_USEC_PER_SEC;
+  (void) pad;
+  (void) info;
+  g_atomic_int_set (blocked, TRUE);
+  while (g_atomic_int_get (blocked) && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_false (g_atomic_int_get (blocked));
+  return GST_PAD_PROBE_REMOVE;
+}
+
+static void
+check_push_pause (gboolean drain)
+{
+  GstHarness *h = start_decoder (FALSE);
+  DecoderFinishCall call = { .h = h };
+  gint blocked = FALSE;
+  GThread *thread;
+  gint64 until;
+  guint i;
+
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_set_output_paused (TRUE);
+  gst_pad_add_probe (h->sinkpad, GST_PAD_PROBE_TYPE_BUFFER, block_picture,
+      &blocked, NULL);
+  for (i = 0; i < 2; i++) {
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+  }
+  if (!drain) {
+    mpp_mock_dec_plan_output (2, input_pts (2), 3);
+    mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  }
+  thread = g_thread_new ("paused", drain ? finish_decoder_thread : push_thread,
+      &call);
+  wait_for_put (2);
+  mpp_mock_dec_set_output_paused (FALSE);
+  until = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (!g_atomic_int_get (&blocked) && g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_true (g_atomic_int_get (&blocked));
+  g_assert_false (completed (&call, 5 * G_USEC_PER_SEC));
+  mpp_mock_dec_set_put_result (0, MPP_OK);
+  g_atomic_int_set (&blocked, FALSE);
+  g_assert_true (completed (&call, G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+  if (!drain)
+    g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < (drain ? 2 : 3); i++) {
+    GstBuffer *out = gst_harness_try_pull (h);
+    g_assert_nonnull (out);
+    g_assert_cmpuint (output_identity (out), ==, i + 1);
+    gst_buffer_unref (out);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  stop_decoder (h);
+}
+
+static void
+check_input_waits (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  guint i;
+
+  for (i = 0; i < 4; i++) {
+    DecoderFinishCall call = { .h = h };
+    guint before = mpp_mock_dec_put_calls ();
+    gint64 start = g_get_monotonic_time ();
+    GThread *thread;
+
+    mpp_mock_dec_set_put_result (0, i == 2 ? MPP_ERR_TIMEOUT : MPP_ERR_BUFFER_FULL);
+    thread = g_thread_new ("input", push_thread, &call);
+    wait_for_put (before);
+    if (!i) {
+      g_assert_true (completed (&call, 3 * G_USEC_PER_SEC));
+      g_assert_cmpint (g_get_monotonic_time () - start, >=, 2 * G_USEC_PER_SEC);
+      g_assert_cmpint (call.result, ==, GST_FLOW_ERROR);
+      g_thread_join (thread);
+      stop_decoder (h);
+      h = start_decoder (FALSE);
+      continue;
+    }
+    if (i < 3) {
+      GstSegment segment;
+      g_assert_true (gst_harness_push_event (h, gst_event_new_flush_start ()));
+      g_assert_true (completed (&call, G_USEC_PER_SEC));
+      g_assert_cmpint (call.result, ==, GST_FLOW_FLUSHING);
+      g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+      gst_segment_init (&segment, GST_FORMAT_TIME);
+      g_assert_true (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+    } else {
+      g_assert_false (completed (&call, G_USEC_PER_SEC));
+      mpp_mock_dec_set_put_result (0, MPP_OK);
+      g_assert_true (completed (&call, G_USEC_PER_SEC));
+      g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+    }
+    g_thread_join (thread);
+  }
+  g_assert_true (wait_for_accounted_outputs (1));
+  g_assert_true (gst_harness_set_time (h, 10 * GST_SECOND));
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (3)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (2));
+  stop_decoder (h);
+}
+
 static void
 run_accounting_tests (void)
 {
@@ -1984,6 +2121,12 @@ main (int argc, char **argv)
   /* The blit the mock library provides is the legacy one. */
   g_setenv ("GST_MPP_RGA_LEGACY_BLIT", "1", TRUE);
   gst_init (&argc, &argv);
+
+  if (argc == 2 && !strcmp (argv[1], "waits")) {
+    check_input_waits ();
+    check_push_pause (FALSE);
+    goto done;
+  }
 
   if (g_getenv ("MPP_DECODER_SEAM_ACCOUNTING_ONLY")) {
     run_accounting_tests ();

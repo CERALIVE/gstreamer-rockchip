@@ -223,6 +223,31 @@ gst_mpp_dec_get_property (GObject * object,
   }
 }
 
+static gboolean
+gst_mpp_dec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  /* FLUSH_STOP is serialized behind the very packet we need to cancel. */
+  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START)
+    g_atomic_int_inc (&self->reset_generation);
+  return GST_VIDEO_DECODER_CLASS (parent_class)->sink_event (decoder, event);
+}
+
+static gboolean
+gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
+{
+  gint64 now = g_get_monotonic_time ();
+  gint current = g_atomic_int_get (&self->output_generation);
+
+  /* Also notice a downstream push that began and ended between retries. */
+  if ((current & 1) || current != *previous || !*since) {
+    *previous = current;
+    *since = now;
+  }
+  return now - *since >= 2 * G_USEC_PER_SEC;
+}
+
 static GstFlowReturn
 gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 {
@@ -1430,6 +1455,7 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   if (!mframe)
     return;
 
+  g_atomic_int_inc (&self->output_generation);
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (mpp_frame_get_info_change (mframe)) {
@@ -1564,6 +1590,7 @@ out:
   }
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  g_atomic_int_inc (&self->output_generation);
   return;
 info_change:
   GST_INFO_OBJECT (self, "video info changed");
@@ -1581,10 +1608,13 @@ drop:
 }
 
 static GstFlowReturn
-gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
+gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt,
+    gint generation)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstMppDec *self = GST_MPP_DEC (decoder);
+  gint previous = 0;
+  gint64 since = 0;
 
   while (1) {
     GstFlowReturn task_ret;
@@ -1593,6 +1623,8 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
     task_ret = self->task_ret;
     GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
 
+    if (generation != g_atomic_int_get (&self->reset_generation))
+      return GST_FLOW_FLUSHING;
     if (task_ret != GST_FLOW_OK)
       return task_ret;
 
@@ -1602,7 +1634,13 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
       case MPP_ERR_BUFFER_FULL:
         /* fall-through */
       case MPP_ERR_TIMEOUT:
-        /* Timed out */
+        if (self->mpp_type != MPP_VIDEO_CodingMJPEG &&
+            gst_mpp_dec_stalled (self, &previous, &since)) {
+          GST_ELEMENT_ERROR (self, STREAM, DECODE,
+              ("Decoder refused input for two seconds"), (NULL));
+          return GST_FLOW_ERROR;
+        }
+        g_usleep (1000);
         break;
       default:
         /* Unknown error */
@@ -1622,6 +1660,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   MppPacket mpkt = NULL;
   gboolean packet_has_buffer = FALSE;
   gboolean parameter_set_only;
+  gint generation = g_atomic_int_get (&self->reset_generation);
 
   GST_MPP_DEC_LOCK (decoder);
 
@@ -1670,7 +1709,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
     self->seen_valid_pts = TRUE;
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
-  ret = gst_mpp_dec_send_mpp_packet_unlocked (decoder, mpkt);
+  ret = gst_mpp_dec_send_mpp_packet_unlocked (decoder, mpkt, generation);
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (G_UNLIKELY (ret == GST_FLOW_ERROR))
@@ -1815,6 +1854,7 @@ gst_mpp_dec_class_init (GstMppDecClass * klass)
   decoder_class->start = GST_DEBUG_FUNCPTR (gst_mpp_dec_start);
   decoder_class->stop = GST_DEBUG_FUNCPTR (gst_mpp_dec_stop);
   decoder_class->flush = GST_DEBUG_FUNCPTR (gst_mpp_dec_flush);
+  decoder_class->sink_event = GST_DEBUG_FUNCPTR (gst_mpp_dec_sink_event);
   decoder_class->drain = GST_DEBUG_FUNCPTR (gst_mpp_dec_drain);
   decoder_class->finish = GST_DEBUG_FUNCPTR (gst_mpp_dec_finish);
   decoder_class->set_format = GST_DEBUG_FUNCPTR (gst_mpp_dec_set_format);

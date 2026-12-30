@@ -74,6 +74,9 @@ struct _GstMppDec
   /* generation bumped before a non-draining reset wakes blocked MPP calls */
   gint reset_generation;
 
+  /* Odd while processing output, even while polling MPP. */
+  gint output_generation;
+
   /* drop frames when flushing but not draining */
   gboolean draining;
 

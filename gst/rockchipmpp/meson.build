@@ -144,6 +144,17 @@ test('rockchipmpp decoder dmabuf caps and pending-frame bound', decoder_seam,
   workdir : meson.project_build_root(),
   is_parallel : false)
 
+test('rockchipmpp decoder waits', decoder_seam,
+  args : ['waits'],
+  depends : [rockchipmpp, mock_mpp],
+  env : [
+    'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+    'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-waits.log',
+    'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+  ],
+  workdir : meson.project_build_root(),
+  is_parallel : false)
+
 test('rockchipmpp plugin registration and properties',
   find_program('../../tests/plugin_tests.sh'),
   env : [
