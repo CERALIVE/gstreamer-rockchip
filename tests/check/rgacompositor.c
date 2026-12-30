@@ -729,8 +729,11 @@ arm_live_edit (LayoutEdit * edit, GMutex * lock,
   g_atomic_pointer_set (&live_edit, edit);
 }
 
+/* GNU ld also matches the shared libraries against the wrapped name, so it
+ * cannot stay hidden. The libraries still call GLib directly. */
 void __real_g_mutex_unlock (GMutex * mutex);
-void __wrap_g_mutex_unlock (GMutex * mutex);
+void __wrap_g_mutex_unlock (GMutex * mutex)
+    __attribute__ ((visibility ("default")));
 
 /* The linker sends every g_mutex_unlock() of this check here, including the
  * element's GST_OBJECT_UNLOCK(). A writer can get in wherever the reader drops
