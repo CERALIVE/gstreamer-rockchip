@@ -354,7 +354,10 @@ gst_mpp_jpeg_dec_set_format (GstVideoDecoder * decoder,
       src_format = pp_format;
   }
 
-  if (dst_format != src_format || dst_width != width || dst_height != height) {
+  /* Rotation and crop are added when the first direct picture arrives. */
+  mppdec->convert = dst_format != src_format ||
+      dst_width != width || dst_height != height;
+  if (mppdec->convert) {
     if (!gst_mpp_use_rga ()) {
       GST_ELEMENT_ERROR (self, CORE, NEGOTIATION,
           ("no 2D converter available for %s",
@@ -368,7 +371,6 @@ gst_mpp_jpeg_dec_set_format (GstVideoDecoder * decoder,
         gst_mpp_video_format_to_string (src_format), width, height,
         gst_mpp_video_format_to_string (dst_format), dst_width, dst_height);
 
-    mppdec->convert = TRUE;
     align = 0;
   }
 

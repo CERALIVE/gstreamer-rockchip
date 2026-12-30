@@ -2755,6 +2755,59 @@ check_output_failure (GstHarness * h, gboolean ready)
   stop_decoder (h);
 }
 
+/* Only the middle size needs the 2D converter. */
+static void
+check_jpeg_round_trip (gboolean yuv422)
+{
+  static const gint sizes[][2] = { {1280, 720}, {1920, 1080}, {1280, 720} };
+  GstVideoFormat format = yuv422 ? GST_VIDEO_FORMAT_NV16 : GST_VIDEO_FORMAT_NV12;
+  GAsyncQueue *pictures = g_async_queue_new ();
+  GstHarness *h;
+  guint i;
+
+  mpp_mock_dec_arm (1280, 720);
+  mpp_mock_dec_set_frame_format (yuv422 ? MPP_FMT_YUV422SP : MPP_FMT_YUV420SP);
+  mpp_mock_dec_plan_size (1, 1920, 1080);
+  mpp_mock_dec_plan_size (2, 1280, 720);
+  h = gst_harness_new ("mppjpegdec");
+  g_object_set (h->element, "width", 1280, "height", 720, NULL);
+  gst_pad_add_probe (h->sinkpad, GST_PAD_PROBE_TYPE_BUFFER, record_picture,
+      pictures, NULL);
+  for (i = 0; i < G_N_ELEMENTS (sizes); i++) {
+    gchar *caps = g_strdup_printf ("image/jpeg,parsed=true,framerate=30/1,"
+        "format=%s,width=%d,height=%d", yuv422 ? "Y42B" : "I420",
+        sizes[i][0], sizes[i][1]);
+
+    gst_harness_set_src_caps_str (h, caps);
+    g_free (caps);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+    /* A direct picture is held for the next one. A converted one is a copy. */
+    g_assert_cmpint (g_async_queue_length (pictures), ==, i == 1 ? 2 : i);
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 0; i < G_N_ELEMENTS (sizes); i++) {
+    DeliveredPicture *picture = g_async_queue_try_pop (pictures);
+    GstBuffer *out = gst_harness_try_pull (h);
+
+    g_assert_nonnull (picture);
+    g_assert_nonnull (out);
+    g_assert_cmpuint (picture->pts, ==, input_pts (i));
+    g_assert_cmpint (picture->caps_width, ==, 1280);
+    g_assert_cmpint (picture->caps_height, ==, 720);
+    g_assert_cmpuint (picture->width, ==, 1280);
+    g_assert_cmpuint (picture->height, ==, 720);
+    g_assert_cmpint (gst_buffer_get_video_meta (out)->format, ==, format);
+    gst_buffer_unref (out);
+    g_free (picture->label);
+    g_free (picture);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 3);
+  g_async_queue_unref (pictures);
+  stop_decoder (h);
+}
+
 static guint dequeue_calls, returned_tasks;
 static gboolean refuse_task_return;
 
@@ -2948,6 +3001,9 @@ main (int argc, char **argv)
 
   if (argc == 2 && !strcmp (argv[1], "jpeg")) {
     mpp_mock_rga_set_enabled (TRUE);
+    /* First: the converter remembers format pairs that failed, as below. */
+    check_jpeg_round_trip (FALSE);
+    check_jpeg_round_trip (TRUE);
     check_jpeg_late_output ();
     check_jpeg_interrupted_stop ();
     check_jpeg_slow_stop ();
