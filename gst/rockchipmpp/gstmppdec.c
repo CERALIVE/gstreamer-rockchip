@@ -413,16 +413,19 @@ gst_mpp_dec_start (GstVideoDecoder * decoder)
   return TRUE;
 }
 
-static void
+static gboolean
 gst_mpp_dec_clear_allocator (GstVideoDecoder * decoder)
 {
   GstMppDec *self = GST_MPP_DEC (decoder);
   if (self->allocator) {
+    if (self->mpi->control (self->mpp_ctx, MPP_DEC_SET_EXT_BUF_GROUP, NULL)) {
+      GST_ERROR_OBJECT (self, "failed to detach decoder buffer group");
+      return FALSE;
+    }
     gst_mpp_allocator_set_cacheable (self->allocator, FALSE);
-    gst_object_unref (self->allocator);
-    self->allocator = NULL;
-    self->mpi->control (self->mpp_ctx, MPP_DEC_SET_EXT_BUF_GROUP, NULL);
+    gst_clear_object (&self->allocator);
   }
+  return TRUE;
 }
 
 static gboolean
@@ -451,6 +454,8 @@ gst_mpp_dec_stop (GstVideoDecoder * decoder)
   }
 
   mpp_destroy (self->mpp_ctx);
+  /* A refused detach keeps the group alive until context destruction. */
+  gst_clear_object (&self->allocator);
 
   if (self->last_frame) {
     gst_video_codec_frame_unref (self->last_frame);
@@ -486,7 +491,8 @@ gst_mpp_dec_finish (GstVideoDecoder * decoder)
   ret = gst_mpp_dec_reset (decoder, TRUE, FALSE);
 
   /* No need to caching buffers after finished */
-  gst_mpp_dec_clear_allocator (decoder);
+  if (!gst_mpp_dec_clear_allocator (decoder) && ret == GST_FLOW_OK)
+    ret = GST_FLOW_ERROR;
 
   return ret;
 }
@@ -684,7 +690,8 @@ gst_mpp_dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     gst_mpp_dec_reset (decoder, TRUE, FALSE);
 
     /* Clear cached buffers when format info changed */
-    gst_mpp_dec_clear_allocator (decoder);
+    if (!gst_mpp_dec_clear_allocator (decoder))
+      return FALSE;
 
     gst_video_codec_state_unref (self->input_state);
     self->input_state = NULL;

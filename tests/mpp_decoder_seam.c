@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../gst/rockchipmpp/gstmpprgabackend.h"
+#include "../gst/rockchipmpp/gstmppdec.h"
 #include "mock_mpp.h"
 
 void mpp_mock_dec_arm (unsigned width, unsigned height);
@@ -2192,6 +2193,51 @@ check_close_timestamps (void)
   stop_decoder (h);
 }
 
+static MppApi *original_api;
+static gpointer watched_allocator;
+static guint detach_calls;
+static gboolean refuse_detach;
+
+static MPP_RET
+observe_detach (MppCtx ctx, MpiCmd cmd, MppParam param)
+{
+  if (cmd == MPP_DEC_SET_EXT_BUF_GROUP && !param) {
+    g_assert_nonnull (watched_allocator);
+    detach_calls++;
+    if (refuse_detach)
+      return MPP_NOK;
+  }
+  return original_api->control (ctx, cmd, param);
+}
+
+static void
+check_group_detach (gboolean refuse)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
+
+  original_api = dec->mpi;
+  observed.control = observe_detach;
+  dec->mpi = &observed;
+  detach_calls = 0;
+  refuse_detach = refuse;
+  mpp_mock_dec_set_output_suppressed (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_fixture_input_buffer (
+              h264_parameter_sets_bytestream, sizeof (h264_parameter_sets_bytestream),
+              GST_CLOCK_TIME_NONE)), ==, GST_FLOW_OK);
+  watched_allocator = dec->allocator;
+  g_object_add_weak_pointer (G_OBJECT (dec->allocator), &watched_allocator);
+  g_assert_cmpint (finish_decoder (h), ==, refuse ? GST_FLOW_ERROR : GST_FLOW_OK);
+  g_assert_cmpuint (detach_calls, ==, 1);
+  if (refuse)
+    g_assert_nonnull (watched_allocator);
+  else
+    g_assert_null (watched_allocator);
+  stop_decoder (h);
+  g_assert_null (watched_allocator);
+}
+
 static void
 run_accounting_tests (void)
 {
@@ -2249,6 +2295,8 @@ main (int argc, char **argv)
   g_print ("DMA_DRM peer caps negotiation: SKIP (requires GStreamer >= 1.24)\n");
 #endif
   test_decoder_allocator_requests_dma32 ();
+  check_group_detach (FALSE);
+  check_group_detach (TRUE);
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();
