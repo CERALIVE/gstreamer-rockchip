@@ -1304,7 +1304,7 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
     GST_ELEMENT_ERROR (self, STREAM, ENCODE,
         ("encoder restart budget exhausted"),
         ("%s returned MPP error %d", operation, error));
-    self->task_ret = GST_FLOW_ERROR;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     return FALSE;
   }
 
@@ -1339,7 +1339,7 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
       self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg)) {
     GST_ELEMENT_ERROR (self, STREAM, ENCODE, ("failed to restart MPP encoder"),
         ("%s returned MPP error %d", operation, error));
-    self->task_ret = GST_FLOW_ERROR;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     self->restarting = FALSE;
     return FALSE;
   }
@@ -1374,7 +1374,7 @@ gst_mpp_enc_handle_runtime_error (GstVideoEncoder * encoder,
   if (error == MPP_ERR_TIMEOUT || error == MPP_NOK)
     return FALSE;
   if (self->restarting || GST_MPP_ENC_FLUSHING (encoder)) {
-    self->task_ret = GST_FLOW_ERROR;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     return FALSE;
   }
   restarted = gst_mpp_enc_restart_context (encoder, operation, error);
@@ -1493,7 +1493,7 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
   g_atomic_int_set (&self->flushing, self->stopping);
   self->draining = FALSE;
 
-  self->task_ret = GST_FLOW_OK;
+  g_atomic_int_set (&self->task_ret, GST_FLOW_OK);
   self->mpi->reset (self->mpp_ctx);
 
   /* MPP leaves encoder output queued across reset. Drain through the normal
@@ -1517,7 +1517,7 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
     result = GST_FLOW_ERROR;
   }
 
-  self->task_ret = GST_FLOW_OK;
+  g_atomic_int_set (&self->task_ret, GST_FLOW_OK);
   GST_MPP_ENC_SET_PENDING (encoder, 0);
 
   if (self->frames) {
@@ -1566,7 +1566,7 @@ gst_mpp_enc_start (GstVideoEncoder * encoder)
   if (self->mpi->control (self->mpp_ctx, MPP_ENC_GET_CFG, self->mpp_cfg))
     goto err_deinit_cfg;
 
-  self->task_ret = GST_FLOW_OK;
+  g_atomic_int_set (&self->task_ret, GST_FLOW_OK);
   GST_MPP_ENC_PROP_LOCK (encoder);
   self->input_state = NULL;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
@@ -2342,6 +2342,7 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   }
 
   GST_DEBUG_OBJECT (self, "encoding frame %d", frame_number);
+  self->last_progress = g_get_monotonic_time ();
   self->frames = g_list_delete_link (self->frames, self->frames);
   return TRUE;
 }
@@ -2456,9 +2457,12 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   GST_DEBUG_OBJECT (self, "finish frame ts=%" GST_TIME_FORMAT,
       GST_TIME_ARGS (frame->pts));
 
-  self->task_ret = gst_video_encoder_finish_frame (encoder, frame);
+  g_atomic_int_set (&self->task_ret, gst_video_encoder_finish_frame (encoder,
+          frame));
 
 out:
+  /* finish_frame may have blocked in the downstream peer. */
+  self->last_progress = g_get_monotonic_time ();
   mpp_packet_deinit (&mpkt);
   return TRUE;
 error:
@@ -2469,7 +2473,8 @@ rc_drop:
 drop:
   GST_DEBUG_OBJECT (self, "drop frame");
   gst_buffer_replace (&frame->output_buffer, NULL);
-  self->task_ret = gst_video_encoder_finish_frame (encoder, frame);
+  g_atomic_int_set (&self->task_ret, gst_video_encoder_finish_frame (encoder,
+          frame));
   goto out;
 }
 
@@ -2486,7 +2491,7 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
 
   if (GST_MPP_ENC_FLUSHING (encoder) && !GST_MPP_ENC_PENDING (encoder)) {
     GST_INFO_OBJECT (self, "flushing");
-    self->task_ret = GST_FLOW_FLUSHING;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
     goto out;
   }
 
@@ -2502,6 +2507,17 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
    * faulting rather than merely idle. */
   gst_mpp_enc_poll_kernel_faults (encoder);
 
+  if (self->task_ret == GST_FLOW_OK && !GST_MPP_ENC_FLUSHING (encoder) &&
+      GST_MPP_ENC_PENDING (encoder) &&
+      g_get_monotonic_time () - self->last_progress >= 2 * G_USEC_PER_SEC) {
+    /* Reset can itself block indefinitely on a silent context. */
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
+    GST_ELEMENT_ERROR (self, STREAM, ENCODE,
+        ("encoder returned nothing for 2 s"),
+        ("%d pictures pending", GST_MPP_ENC_PENDING (encoder)));
+    goto out;
+  }
+
   if (GST_MPP_ENC_FLUSHING (encoder) && GST_MPP_ENC_PENDING (encoder) &&
       !packet_progress) {
     do {
@@ -2513,7 +2529,7 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
       GST_WARNING_OBJECT (self,
           "pausing encoder drain with %d pending frames after no output progress",
           GST_MPP_ENC_PENDING (encoder));
-      self->task_ret = GST_FLOW_FLUSHING;
+      g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
     }
   }
   if (packet_progress && self->draining)
@@ -2525,6 +2541,7 @@ out:
     GST_DEBUG_OBJECT (self, "leaving output thread: %s",
         gst_flow_get_name (self->task_ret));
 
+    GST_MPP_ENC_BROADCAST (encoder);
     gst_pad_pause_task (encoder->srcpad);
   }
 
@@ -2566,6 +2583,11 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
       generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
 
+  if (self->task_ret != GST_FLOW_OK) {
+    ret = self->task_ret;
+    goto drop;
+  }
+
   if (G_UNLIKELY (!GST_MPP_ENC_TASK_STARTED (encoder))) {
     GST_DEBUG_OBJECT (self, "starting encoding thread");
 
@@ -2591,6 +2613,7 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
     GST_MPP_ENC_WAIT (encoder,
         GST_MPP_ENC_PENDING (encoder) <
         (gint) gst_mpp_enc_get_max_pending (encoder) ||
+        g_atomic_int_get (&self->task_ret) != GST_FLOW_OK ||
         GST_MPP_ENC_FLUSHING (encoder) ||
         generation != g_atomic_int_get (&self->flush_generation));
     GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
@@ -2600,6 +2623,12 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
       generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
 
+  if (self->task_ret != GST_FLOW_OK) {
+    ret = self->task_ret;
+    goto drop;
+  }
+  if (!GST_MPP_ENC_PENDING (encoder))
+    self->last_progress = g_get_monotonic_time ();
   g_atomic_int_inc (&self->pending_frames);
   self->frames =
       g_list_append (self->frames,

@@ -1,5 +1,13 @@
 # Encoder runtime contract
 
+## Silent live encoder [EXISTS, host regression]
+
+While work is pending the output loop reports one encode error after two
+seconds without an accepted picture or a returned packet. It wakes waiting
+input and pauses without calling reset. Idle time and downstream pushes do
+not count. MPP reset or destroy during later teardown can still block in the
+vendor library. A stuck call remains the engine watchdog’s responsibility.
+
 ## Final stop [EXISTS, host regression]
 
 Final reset closes input until the next successful start. Late caps and flush

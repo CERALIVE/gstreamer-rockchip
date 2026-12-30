@@ -75,8 +75,9 @@ struct _GstMppEnc
   GMutex event_mutex;
   GCond event_cond;
 
-  /* flow return from pad task */
-  GstFlowReturn task_ret;
+  /* Producer reads this without the stream lock during capacity waits. */
+  gint task_ret;
+  gint64 last_progress;
 
   MppEncHeaderMode header_mode;
   MppEncRcMode rc_mode;
