@@ -1057,9 +1057,6 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
   self->ref_dirty = FALSE;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
 
-  if (applied)
-    *applied = TRUE;
-
   /* Resolve the auto sentinel into the snapshot only. self->bps must keep its
    * 0, or the first geometry the encoder sees becomes the permanent target. */
   fps_out = gst_mpp_enc_effective_fps_out (&properties);
@@ -1199,20 +1196,28 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
   if (codec_error) {
     GST_ERROR_OBJECT (self, "refusing to apply a config the codec cannot "
         "express");
-    return FALSE;
+    goto retry;
   }
 
   if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg)) {
     GST_WARNING_OBJECT (self, "failed to set enc cfg");
-    return FALSE;
+    goto retry;
   }
 
+  if (applied)
+    *applied = TRUE;
   if (properties.fps_out > 0)
     gst_mpp_enc_update_latency (encoder, properties.fps_out, 1);
   else
     gst_mpp_enc_update_latency (encoder, properties.fps_n, properties.fps_d);
 
   return TRUE;
+
+retry:
+  GST_MPP_ENC_PROP_LOCK (encoder);
+  self->prop_dirty = TRUE;
+  GST_MPP_ENC_PROP_UNLOCK (encoder);
+  return FALSE;
 }
 
 gboolean

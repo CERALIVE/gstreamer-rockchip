@@ -226,7 +226,7 @@ gst_mpp_jpeg_enc_handle_frame (GstVideoEncoder * encoder,
     return pclass->handle_frame (encoder, frame);
 
   if (G_UNLIKELY (!gst_mpp_jpeg_enc_apply_properties (encoder))) {
-    gst_video_codec_frame_unref (frame);
+    gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_NOT_NEGOTIATED;
   }
 

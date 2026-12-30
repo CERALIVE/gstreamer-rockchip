@@ -1,5 +1,11 @@
 # Encoder runtime contract
 
+## Refused encoder settings [EXISTS, host regression]
+
+A refused property update finishes the picture without output and returns
+`NOT_NEGOTIATED`. Its timestamp cannot move to the next packet. Codec validation
+and SET_CFG failures keep the update pending, even without another setter.
+
 ## Cancelled input [EXISTS, host regression]
 
 A cancelled picture releases its converted pixels before finishing the frame.

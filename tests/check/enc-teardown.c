@@ -228,6 +228,55 @@ GST_START_TEST(test_stop_never_pushes_converted_input) {
 }
 GST_END_TEST
 
+extern void mpp_mock_enc_reject_ref_cfg(int reject);
+
+GST_START_TEST(test_refused_settings_keep_packet_times) {
+  const char *factories[] = {"mpph264enc", "mpph265enc", "mppvp8enc", "mppjpegenc"};
+  const guint accepted[] = {0, 3, 4, 5};
+  for (guint k = 0; k < G_N_ELEMENTS(factories); k++) {
+    mpp_mock_reset();
+    GstHarness *h = enc_test_harness(factories[k], INPUT_CAPS);
+    gst_harness_set_drop_buffers(h, FALSE);
+    fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+    fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+    mpp_mock_enc_reject_ref_cfg(TRUE);
+    g_object_set(h->element, "num-temporal-layers", 2, NULL);
+    for (guint i = 1; i <= 2; i++)
+      fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_NOT_NEGOTIATED);
+    mpp_mock_enc_reject_ref_cfg(FALSE);
+    for (guint i = 3; i <= 5; i++)
+      fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_OK);
+    fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 4));
+    fail_unless_equals_int(gst_harness_buffers_in_queue(h), 4);
+    for (guint i = 0; i < G_N_ELEMENTS(accepted); i++) {
+      GstBuffer *b = gst_harness_try_pull(h);
+      fail_unless(b);
+      fail_unless_equals_uint64(GST_BUFFER_PTS(b),
+                                gst_util_uint64_scale(accepted[i], GST_SECOND, 30));
+      fail_unless_equals_uint64(GST_BUFFER_DTS(b), GST_BUFFER_PTS(b));
+      gst_buffer_unref(b);
+    }
+    fail_if(gst_video_encoder_get_oldest_frame(GST_VIDEO_ENCODER(h->element)));
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
+GST_START_TEST(test_invalid_level_stays_refused) {
+  mpp_mock_reset();
+  GstHarness *h = enc_test_harness("mpph264enc", INPUT_CAPS);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  g_object_set(h->element, "bitrate", 2000000000, NULL);
+  for (guint i = 1; i <= 2; i++)
+    fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_NOT_NEGOTIATED);
+  g_object_set(h->element, "bitrate", 500000, NULL);
+  fail_unless_equals_int(enc_test_push(h, 3, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"), 500000);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_teardown_suite(void) {
   Suite *suite = suite_create("enc-teardown");
   TCase *tc = tcase_create("late-input");
@@ -238,6 +287,8 @@ static Suite *enc_teardown_suite(void) {
   tcase_add_test(tc, test_jpeg_late_frame);
   tcase_add_test(tc, test_pad_flush_cancels_full_window);
   tcase_add_test(tc, test_stop_never_pushes_converted_input);
+  tcase_add_test(tc, test_refused_settings_keep_packet_times);
+  tcase_add_test(tc, test_invalid_level_stays_refused);
   suite_add_tcase(suite, tc);
   return suite;
 }
