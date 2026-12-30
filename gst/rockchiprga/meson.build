@@ -46,6 +46,8 @@ rgacompositor_check = executable('rgacompositor-check',
    '../rockchipmpp/gstmpprgatuple.c'],
   c_args : [gst_rockchip_args, '-Wextra', '-DHAVE_RGA', '-DRGA_COMPOSITOR_CHECK',
             '-DGST_MPP_RGA_ENABLE_IM2D'],
+  # Live edit tests run a property writer at the exact point a lock is dropped.
+  link_args : '-Wl,--wrap=g_mutex_unlock',
   include_directories : [configinc, rockchiprga_inc],
   dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep,
                   rga_dep])

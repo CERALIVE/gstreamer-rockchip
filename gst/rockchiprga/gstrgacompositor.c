@@ -125,7 +125,6 @@ G_DEFINE_TYPE_WITH_CODE (GstRgaCompositor, gst_rga_compositor,
         gst_rga_compositor_child_proxy_init));
 
 #ifdef RGA_COMPOSITOR_CHECK
-extern void rgacompositor_sampled (GstElement * element);
 extern void rgacompositor_releasing (GstElement * element);
 
 GMutex *
@@ -753,9 +752,6 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
   }
   g_mutex_unlock (&self->lock);
 
-#ifdef RGA_COMPOSITOR_CHECK
-  rgacompositor_sampled (GST_ELEMENT (self));
-#endif
   if (inputs[1].buffer) {
     for (i = 0; i < 2; i++)
       g_object_get (inputs[i].pad, "zorder", &inputs[i].config.zorder, NULL);
