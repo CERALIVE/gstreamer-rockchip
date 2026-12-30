@@ -2654,6 +2654,48 @@ check_jpeg_interrupted_stop (void)
   g_print ("JPEG: 20 interrupted stops and one withheld pair released once\n");
 }
 
+static gint late_polls;
+
+/* Nothing is ready yet, as while the driver gives up on a stuck picture. */
+static MPP_RET
+poll_late_output (MppCtx ctx, MppPortType port, MppPollType timeout)
+{
+  if (port == MPP_PORT_OUTPUT && g_atomic_int_get (&late_polls) > 0) {
+    g_atomic_int_add (&late_polls, -1);
+    g_usleep (timeout * 1000);
+    return MPP_NOK;
+  }
+  return original_api->poll (ctx, port, timeout);
+}
+
+static void
+check_jpeg_slow_stop (void)
+{
+  GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
+  gint64 start;
+
+  original_api = dec->mpi;
+  observed.poll = poll_late_output;
+  dec->mpi = &observed;
+  mpp_mock_dec_set_output_paused (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+  g_atomic_int_set (&late_polls, 50);
+  mpp_mock_dec_set_output_paused (FALSE);
+  start = g_get_monotonic_time ();
+  gst_harness_teardown (h);
+  g_assert_cmpint (g_get_monotonic_time () - start, <, 3 * G_USEC_PER_SEC);
+  /* MPP's worker needs its output slot back before it can be joined, so
+   * releasing the packets after context destruction is too late. */
+  g_assert_cmpuint (mpp_mock_dec_frame_deinits (), ==, 2);
+  g_assert_cmpuint (mpp_mock_jpeg_released (), ==, 2);
+  g_assert_cmpuint (mpp_mock_dec_double_deinits (), ==, 0);
+  mpp_mock_dec_disarm ();
+  reclaim_mock_packets ();
+}
+
 static void
 check_rejected_compression (void)
 {
@@ -2842,12 +2884,17 @@ main (int argc, char **argv)
 
   if (argc == 2 && !strcmp (argv[1], "jpeg")) {
     mpp_mock_rga_set_enabled (TRUE);
+    check_jpeg_late_output ();
+    check_jpeg_interrupted_stop ();
+    check_jpeg_slow_stop ();
+    goto done;
+  }
+
+  if (argc == 2 && !strcmp (argv[1], "jpeg-waits")) {
     check_jpeg_waits ();
     check_jpeg_handoff ();
     check_jpeg_blocked_push (FALSE);
     check_jpeg_blocked_push (TRUE);
-    check_jpeg_late_output ();
-    check_jpeg_interrupted_stop ();
     goto done;
   }
 

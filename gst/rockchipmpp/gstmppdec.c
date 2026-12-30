@@ -367,8 +367,8 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
   self->draining = drain;
 
   shutdown_result = gst_mpp_dec_stop_task (decoder, drain);
-  if (GST_MPP_DEC_GET_CLASS (decoder)->discard_output && self->input_state)
-    GST_MPP_DEC_GET_CLASS (decoder)->discard_output (decoder);
+  if (GST_MPP_DEC_GET_CLASS (decoder)->retire_output)
+    GST_MPP_DEC_GET_CLASS (decoder)->retire_output (decoder);
 
   result = self->task_ret == GST_FLOW_EOS ? GST_FLOW_OK : self->task_ret;
   if (shutdown_result != GST_FLOW_OK)

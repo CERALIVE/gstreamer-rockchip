@@ -125,7 +125,7 @@ struct _GstMppDecClass
     MppFrame (*poll_mpp_frame) (GstVideoDecoder * decoder, gint timeout_ms);
     gboolean (*shutdown) (GstVideoDecoder * decoder, gboolean drain,
       GstFlowReturn * shutdown_result);
-    void (*discard_output) (GstVideoDecoder * decoder);
+  void (*retire_output) (GstVideoDecoder * decoder);
 };
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GstMppDec, gst_object_unref);

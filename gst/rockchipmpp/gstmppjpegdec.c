@@ -34,6 +34,8 @@
 
 #define MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US (100 * 1000)
 #define MPP_JPEG_DEC_DRAIN_POLL_MS 10
+/* The driver itself gives up on a stuck picture after about 500 ms. */
+#define MPP_JPEG_DEC_STOP_NO_PROGRESS_US G_USEC_PER_SEC
 
 #define GST_CAT_DEFAULT mpp_jpeg_dec_debug
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
@@ -49,14 +51,18 @@ struct _GstMppJpegDec
   MppBufferGroup input_group;
 
   MppPacket eos_packet;
-  MppFrame eos_frame;
-  /* Input slots are recycled before the corresponding output is posted. */
+
+  /* Frames MPP still has to return, with the input packet to release with
+   * each (none for EOS). The retired ones were sent before the last reset. */
   GHashTable *pending;
   GHashTable *retired;
 };
 
 #define parent_class gst_mpp_jpeg_dec_parent_class
 G_DEFINE_TYPE (GstMppJpegDec, gst_mpp_jpeg_dec, GST_TYPE_MPP_DEC);
+
+static MppFrame gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder,
+    gint timeout_ms);
 
 /* Default output format is auto */
 static GstVideoFormat DEFAULT_PROP_FORMAT = GST_VIDEO_FORMAT_UNKNOWN;
@@ -219,6 +225,29 @@ gst_mpp_jpeg_dec_start (GstVideoDecoder * decoder)
   return TRUE;
 }
 
+/* Destroying the context joins MPP's JPEG worker, which can be waiting for its
+ * only output slot. The final reset stopped input and output and retired all
+ * frames, so polling only gives them back. */
+static void
+gst_mpp_jpeg_dec_discard_output (GstVideoDecoder * decoder)
+{
+  GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
+  guint left = 0;
+  gint64 since = 0;
+
+  while (g_hash_table_size (self->retired)) {
+    if (g_hash_table_size (self->retired) != left) {
+      left = g_hash_table_size (self->retired);
+      since = g_get_monotonic_time ();
+    } else if (g_get_monotonic_time () - since >=
+        MPP_JPEG_DEC_STOP_NO_PROGRESS_US) {
+      GST_WARNING_OBJECT (self, "MPP kept %u frames", left);
+      break;
+    }
+    gst_mpp_jpeg_dec_poll_mpp_frame (decoder, MPP_JPEG_DEC_DRAIN_POLL_MS);
+  }
+}
+
 static gboolean
 gst_mpp_jpeg_dec_stop (GstVideoDecoder * decoder)
 {
@@ -229,13 +258,16 @@ gst_mpp_jpeg_dec_stop (GstVideoDecoder * decoder)
 
   GST_DEBUG_OBJECT (self, "stopping");
 
+  gst_mpp_jpeg_dec_discard_output (decoder);
   pclass->stop (decoder);
 
   /* Only context destruction fences pictures that never came back. MPP
    * frees their frame shells, not the buffered packets in their metadata. */
   g_hash_table_iter_init (&iter, self->retired);
-  while (g_hash_table_iter_next (&iter, NULL, &packet))
-    mpp_packet_deinit (&packet);
+  while (g_hash_table_iter_next (&iter, NULL, &packet)) {
+    if (packet)
+      mpp_packet_deinit (&packet);
+  }
   g_hash_table_unref (self->retired);
   g_hash_table_unref (self->pending);
   mpp_packet_deinit (&self->eos_packet);
@@ -387,6 +419,27 @@ gst_mpp_jpeg_dec_is_poll_timeout (MPP_RET ret, gint timeout_ms)
 }
 
 static MPP_RET
+gst_mpp_jpeg_dec_submit (GstMppJpegDec * self, MppTask mtask, MppFrame mframe,
+    MppPacket mpkt)
+{
+  GstMppDec *mppdec = GST_MPP_DEC (self);
+  MPP_RET ret;
+
+  /* The output task can see the frame before enqueue even returns. */
+  GST_OBJECT_LOCK (self);
+  g_hash_table_insert (self->pending, mframe, mpkt);
+  GST_OBJECT_UNLOCK (self);
+
+  ret = mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask);
+  if (ret != MPP_OK) {
+    GST_OBJECT_LOCK (self);
+    g_hash_table_remove (self->pending, mframe);
+    GST_OBJECT_UNLOCK (self);
+  }
+  return ret;
+}
+
+static MPP_RET
 gst_mpp_jpeg_dec_send_mpp_packet (GstVideoDecoder * decoder,
     MppPacket mpkt, gint timeout_ms)
 {
@@ -425,15 +478,8 @@ gst_mpp_jpeg_dec_send_mpp_packet (GstVideoDecoder * decoder,
 
   mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, mframe);
 
-  GST_OBJECT_LOCK (self);
-  g_hash_table_insert (self->pending, mframe, mpkt);
-  GST_OBJECT_UNLOCK (self);
-  if (mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask)) {
-    GST_OBJECT_LOCK (self);
-    g_hash_table_remove (self->pending, mframe);
-    GST_OBJECT_UNLOCK (self);
+  if (gst_mpp_jpeg_dec_submit (self, mtask, mframe, mpkt))
     goto error;
-  }
 
   return MPP_OK;
 
@@ -451,8 +497,7 @@ error:
 }
 
 static MppFrame
-gst_mpp_jpeg_dec_take_frame (GstVideoDecoder * decoder, gint timeout_ms,
-    gboolean * stale)
+gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
 {
   GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
@@ -460,6 +505,7 @@ gst_mpp_jpeg_dec_take_frame (GstVideoDecoder * decoder, gint timeout_ms,
   MppTask mtask = NULL;
   MppFrame mframe = NULL;
   MppMeta meta;
+  gboolean stale;
 
   if (mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_OUTPUT, timeout_ms))
     return NULL;
@@ -477,65 +523,34 @@ gst_mpp_jpeg_dec_take_frame (GstVideoDecoder * decoder, gint timeout_ms,
   meta = mpp_frame_get_meta (mframe);
   mpp_meta_get_packet (meta, KEY_INPUT_PACKET, &mpkt);
   GST_OBJECT_LOCK (self);
-  if (mframe == self->eos_frame) {
-    self->eos_frame = NULL;
-    *stale = FALSE;
-  } else {
-    *stale = !g_hash_table_remove (self->pending, mframe);
-    if (*stale)
-      g_hash_table_remove (self->retired, mframe);
-  }
+  stale = !g_hash_table_remove (self->pending, mframe);
+  if (stale)
+    g_hash_table_remove (self->retired, mframe);
   GST_OBJECT_UNLOCK (self);
   if (mpkt)
     mpp_packet_deinit (&mpkt);
 
   mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
 
+  if (stale)
+    mpp_frame_deinit (&mframe);
   return mframe;
 }
 
-static MppFrame
-gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
-{
-  gboolean stale;
-  MppFrame frame = gst_mpp_jpeg_dec_take_frame (decoder, timeout_ms, &stale);
-
-  if (frame && stale) {
-    mpp_frame_deinit (&frame);
-    return NULL;
-  }
-  return frame;
-}
-
-/* Submission and output polling have stopped. Return slots before MPP joins
- * its JPEG worker, which can itself be waiting for a free output slot. */
+/* MPP's reset does not take back what its JPEG worker already has. The output
+ * task is not running and the decoder lock keeps new input out. */
 static void
-gst_mpp_jpeg_dec_discard_output (GstVideoDecoder * decoder)
+gst_mpp_jpeg_dec_retire_output (GstVideoDecoder * decoder)
 {
   GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
   GHashTableIter iter;
   gpointer frame, packet;
-  gint64 until = g_get_monotonic_time () + 200 * 1000;
-
-  if (!self->eos_frame && !g_hash_table_size (self->pending) &&
-      !g_hash_table_size (self->retired))
-    return;
 
   g_hash_table_iter_init (&iter, self->pending);
   while (g_hash_table_iter_next (&iter, &frame, &packet)) {
     g_hash_table_insert (self->retired, frame, packet);
     g_hash_table_iter_remove (&iter);
   }
-  self->eos_frame = NULL;
-  do {
-    gboolean stale;
-    MppFrame output = gst_mpp_jpeg_dec_take_frame (decoder,
-        g_hash_table_size (self->retired) ? 10 : 0, &stale);
-    if (output)
-      mpp_frame_deinit (&output);
-    else if (!g_hash_table_size (self->retired))
-      break;
-  } while (g_get_monotonic_time () < until);
 }
 
 static gboolean
@@ -595,15 +610,8 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 
   if (reset_generation != g_atomic_int_get (&mppdec->reset_generation))
     goto cancelled;
-  GST_OBJECT_LOCK (self);
-  self->eos_frame = mframe;
-  GST_OBJECT_UNLOCK (self);
-  if (mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask)) {
-    GST_OBJECT_LOCK (self);
-    self->eos_frame = NULL;
-    GST_OBJECT_UNLOCK (self);
+  if (gst_mpp_jpeg_dec_submit (self, mtask, mframe, NULL))
     goto error;
-  }
 
   return TRUE;
 
@@ -711,7 +719,7 @@ gst_mpp_jpeg_dec_class_init (GstMppJpegDecClass * klass)
       GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_send_mpp_packet);
   pclass->poll_mpp_frame = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_poll_mpp_frame);
   pclass->shutdown = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_shutdown);
-  pclass->discard_output = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_discard_output);
+  pclass->retire_output = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_retire_output);
 
   gobject_class->set_property =
       GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_set_property);
