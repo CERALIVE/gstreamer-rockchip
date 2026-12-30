@@ -234,7 +234,7 @@ gst_mpp_dec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
   return GST_VIDEO_DECODER_CLASS (parent_class)->sink_event (decoder, event);
 }
 
-static gboolean
+gboolean
 gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
 {
   gint64 now = g_get_monotonic_time ();
@@ -253,6 +253,10 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstFlowReturn shutdown_result = GST_FLOW_OK;
+  GstMppDec *self = GST_MPP_DEC (decoder);
+  gint generation = g_atomic_int_get (&self->reset_generation);
+  gint previous = 0;
+  gint64 since = 0;
 
   if (!GST_MPP_DEC_TASK_STARTED (decoder))
     return shutdown_result;
@@ -261,12 +265,23 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
   if (klass->shutdown && klass->shutdown (decoder, drain, &shutdown_result)) {
-    /* Wait for task thread to pause */
+    /* Flush may remove the marker without ever signalling this task. */
     GstTask *task = decoder->srcpad->task;
     if (task) {
       GST_OBJECT_LOCK (task);
-      while (GST_TASK_STATE (task) == GST_TASK_STARTED)
-        GST_TASK_WAIT (task);
+      while (GST_TASK_STATE (task) == GST_TASK_STARTED) {
+        if (generation != g_atomic_int_get (&self->reset_generation)) {
+          shutdown_result = GST_FLOW_FLUSHING;
+          break;
+        }
+        if (gst_mpp_dec_stalled (self, &previous, &since)) {
+          GST_WARNING_OBJECT (self, "decoder drain stalled for two seconds");
+          shutdown_result = GST_FLOW_ERROR;
+          break;
+        }
+        g_cond_wait_until (GST_TASK_GET_COND (task), GST_OBJECT_GET_LOCK (task),
+            g_get_monotonic_time () + 10000);
+      }
       GST_OBJECT_UNLOCK (task);
     }
   }
@@ -343,7 +358,8 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
   self->task_ret = GST_FLOW_OK;
   self->decoded_frames = 0;
 
-  ready_result = gst_mpp_dec_flush_ready_frames (decoder, drain);
+  ready_result = gst_mpp_dec_flush_ready_frames (decoder,
+      drain && result != GST_FLOW_FLUSHING);
   if (result == GST_FLOW_OK && ready_result != GST_FLOW_OK)
     result = ready_result;
 

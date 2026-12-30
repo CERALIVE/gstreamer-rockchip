@@ -127,6 +127,9 @@ GType gst_mpp_dec_get_type (void);
 
 #define GST_FLOW_TIMEOUT GST_FLOW_CUSTOM_ERROR_1
 
+gboolean gst_mpp_dec_stalled (GstMppDec * self, gint * previous,
+    gint64 * since);
+
 #define MPP_DEC_OUT_FORMATS_BASE "NV12, NV16"
 
 #ifdef HAVE_NV12_10LE40

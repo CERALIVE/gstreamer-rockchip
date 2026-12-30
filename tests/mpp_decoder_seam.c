@@ -2056,6 +2056,37 @@ check_push_pause (gboolean drain)
 }
 
 static void
+check_drain_wait (gboolean cancel)
+{
+  GstHarness *h = start_decoder (FALSE);
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+  gint64 start;
+
+  mpp_mock_dec_swallow_eos (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  start = g_get_monotonic_time ();
+  thread = g_thread_new ("draining", finish_decoder_thread, &call);
+  while (!mpp_mock_dec_accepted_eos () &&
+      g_get_monotonic_time () - start < G_USEC_PER_SEC)
+    g_usleep (1000);
+  g_assert_cmpuint (mpp_mock_dec_accepted_eos (), ==, 1);
+  if (cancel)
+    g_assert_true (gst_harness_push_event (h, gst_event_new_flush_start ()));
+  g_assert_true (completed (&call, (cancel ? 1 : 3) * G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, cancel ? GST_FLOW_FLUSHING : GST_FLOW_ERROR);
+  if (cancel)
+    g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  else
+    g_assert_cmpint (g_get_monotonic_time () - start, >=, 2 * G_USEC_PER_SEC);
+  g_assert_cmpint (gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (h->element)),
+      ==, GST_TASK_STOPPED);
+  stop_decoder (h);
+}
+
+static void
 check_input_waits (void)
 {
   GstHarness *h = start_decoder (FALSE);
@@ -2123,6 +2154,9 @@ main (int argc, char **argv)
   gst_init (&argc, &argv);
 
   if (argc == 2 && !strcmp (argv[1], "waits")) {
+    check_drain_wait (FALSE);
+    check_drain_wait (TRUE);
+    check_push_pause (TRUE);
     check_input_waits ();
     check_push_pause (FALSE);
     goto done;

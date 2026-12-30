@@ -31,8 +31,6 @@
 #define GST_MPP_VIDEO_DEC(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), \
     GST_TYPE_MPP_VIDEO_DEC, GstMppVideoDec))
 
-#define MPP_VIDEO_DEC_DRAIN_NO_PROGRESS_US (100 * 1000)
-
 #define GST_CAT_DEFAULT mpp_video_dec_debug
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
 
@@ -273,7 +271,9 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   MppPacket mpkt;
   MPP_RET ret;
-  gint64 deadline;
+  gint generation = g_atomic_int_get (&mppdec->reset_generation);
+  gint previous = 0;
+  gint64 since = 0;
 
   /* It's safe to stop decoding immediately */
   if (!drain)
@@ -282,15 +282,19 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   mpp_packet_init (&mpkt, NULL, 0);
   mpp_packet_set_eos (mpkt);
 
-  deadline = g_get_monotonic_time () + MPP_VIDEO_DEC_DRAIN_NO_PROGRESS_US;
-  while (g_get_monotonic_time () < deadline) {
+  while (!gst_mpp_dec_stalled (mppdec, &previous, &since)) {
+    if (generation != g_atomic_int_get (&mppdec->reset_generation)) {
+      *shutdown_result = GST_FLOW_FLUSHING;
+      mpp_packet_deinit (&mpkt);
+      return FALSE;
+    }
     ret = mppdec->mpi->decode_put_packet (mppdec->mpp_ctx, mpkt);
     if (ret == MPP_OK) {
       mpp_packet_deinit (&mpkt);
       return TRUE;
     }
 
-    if (ret != MPP_ERR_BUFFER_FULL) {
+    if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT) {
       GST_ERROR_OBJECT (decoder, "failed to send EOS packet: %d", ret);
       goto error;
     }
