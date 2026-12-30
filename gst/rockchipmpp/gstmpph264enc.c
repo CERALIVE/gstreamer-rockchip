@@ -112,7 +112,7 @@ GST_STATIC_PAD_TEMPLATE ("src",
         GST_MPP_H264_ENC_SIZE_CAPS ","
         "stream-format = (string) { byte-stream }, "
         "alignment = (string) { au }, "
-        "profile = (string) { baseline, main, high }"));
+        "profile = (string) { baseline, main, high, constrained-baseline }"));
 
 static GstStaticPadTemplate gst_mpp_h264_enc_sink_template =
     GST_STATIC_PAD_TEMPLATE ("sink",
@@ -498,7 +498,9 @@ gst_mpp_h264_enc_set_src_caps (GstVideoEncoder * encoder,
   gst_structure_set (structure, "alignment", G_TYPE_STRING, "au", NULL);
 
   profiles = g_type_class_ref (GST_TYPE_MPP_H264_ENC_PROFILE);
+  /* MPP sets constraint_set0 and constraint_set1 for Baseline. */
   gst_structure_set (structure, "profile", G_TYPE_STRING,
+      profile == GST_MPP_H264_PROFILE_BASELINE ? "constrained-baseline" :
       g_enum_get_value (profiles, profile)->value_nick, NULL);
   g_type_class_unref (profiles);
 
