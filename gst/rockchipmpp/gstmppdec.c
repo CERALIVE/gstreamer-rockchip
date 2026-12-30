@@ -234,6 +234,20 @@ gst_mpp_dec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
   return GST_VIDEO_DECODER_CLASS (parent_class)->sink_event (decoder, event);
 }
 
+/* The pad marks FLUSH_START before sink_event increments reset_generation.
+ * Check it after taking the snapshot to catch a flush already in progress. */
+gboolean
+gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder)
+{
+  GstPad *pad = GST_VIDEO_DECODER_SINK_PAD (decoder);
+  gboolean flushing;
+
+  GST_OBJECT_LOCK (pad);
+  flushing = GST_PAD_IS_FLUSHING (pad);
+  GST_OBJECT_UNLOCK (pad);
+  return flushing;
+}
+
 static gboolean
 gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
 {
@@ -268,6 +282,10 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 
   self->drain_generation = g_atomic_int_get (&self->reset_generation);
   self->drain_since = 0;
+  if (drain && gst_mpp_dec_sink_flushing (decoder)) {
+    drain = FALSE;
+    shutdown_result = GST_FLOW_FLUSHING;
+  }
   GST_DEBUG_OBJECT (decoder, "stopping decoding thread");
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
@@ -1714,7 +1732,8 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 
   GST_DEBUG_OBJECT (self, "handling frame %d", frame->system_frame_number);
 
-  if (G_UNLIKELY (g_atomic_int_get (&self->flushing)))
+  if (G_UNLIKELY (g_atomic_int_get (&self->flushing) ||
+          gst_mpp_dec_sink_flushing (decoder)))
     goto flushing;
 
   if (!self->allocator) {
@@ -1804,7 +1823,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 flushing:
   GST_WARNING_OBJECT (self, "flushing");
   ret = GST_FLOW_FLUSHING;
-  goto drop;
+  goto release;
 no_allocator:
   GST_ERROR_OBJECT (self, "failed to create mpp allocator");
   ret = GST_FLOW_ERROR;
@@ -1828,6 +1847,7 @@ drop:
     mpp_packet_deinit (&mpkt);
 
   gst_buffer_unmap (frame->input_buffer, &mapinfo);
+release:
   gst_video_decoder_release_frame (decoder, frame);
 
   GST_MPP_DEC_UNLOCK (decoder);

@@ -133,6 +133,7 @@ GType gst_mpp_dec_get_type (void);
 #define GST_FLOW_TIMEOUT GST_FLOW_CUSTOM_ERROR_1
 
 gboolean gst_mpp_dec_drain_stalled (GstMppDec * self);
+gboolean gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder);
 
 #define MPP_DEC_OUT_FORMATS_BASE "NV12, NV16"
 

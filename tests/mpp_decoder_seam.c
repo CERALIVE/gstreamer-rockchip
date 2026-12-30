@@ -2107,6 +2107,116 @@ check_push_pause (gboolean drain)
   stop_decoder (h);
 }
 
+static gpointer
+start_flush_thread (gpointer data)
+{
+  g_assert_true (gst_pad_send_event (data, gst_event_new_flush_start ()));
+  return NULL;
+}
+
+static GstPadProbeReturn
+flush_after_admission (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  gboolean *entered = data;
+
+  (void) info;
+  /* The item passed the pad's flushing check, but not the decoder's. */
+  g_thread_join (g_thread_new ("flush-start", start_flush_thread, pad));
+  *entered = TRUE;
+  return GST_PAD_PROBE_REMOVE;
+}
+
+/* The public event call returns a boolean, not finish's flow result. */
+static GstFlowReturn (*video_finish) (GstVideoDecoder *);
+static GstFlowReturn finish_result;
+
+static GstFlowReturn
+record_finish (GstVideoDecoder * decoder)
+{
+  finish_result = video_finish (decoder);
+  return finish_result;
+}
+
+static void
+check_flush_after_admission (void)
+{
+  static const gchar *names[] = { "EOS", "caps", "buffer" };
+  guint i, failures = 0;
+
+  for (i = 0; i < G_N_ELEMENTS (names); i++) {
+    GstHarness *h = start_decoder (FALSE);
+    GstPad *sink = GST_VIDEO_DECODER_SINK_PAD (h->element);
+    GstBus *bus = gst_bus_new ();
+    GstMessage *error;
+    GstFlowReturn result;
+    gboolean entered = FALSE;
+    gint64 start, elapsed;
+    guint calls;
+
+    gst_element_set_bus (h->element, bus);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (1));
+    calls = mpp_mock_dec_put_calls ();
+    mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+    gst_pad_add_probe (sink, i == 2 ? GST_PAD_PROBE_TYPE_BUFFER :
+        GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, flush_after_admission, &entered, NULL);
+    start = g_get_monotonic_time ();
+    if (i == 0) {
+      GstVideoDecoderClass *klass = GST_VIDEO_DECODER_GET_CLASS (h->element);
+
+      video_finish = klass->finish;
+      finish_result = GST_FLOW_OK;
+      klass->finish = record_finish;
+      gst_pad_send_event (sink, gst_event_new_eos ());
+      klass->finish = video_finish;
+      result = finish_result;
+    } else if (i == 1) {
+      GstCaps *caps = gst_caps_from_string (SINK_CAPS_STR);
+
+      gst_caps_set_simple (caps, "width", G_TYPE_INT, 640, NULL);
+      result = gst_pad_send_event (sink, gst_event_new_caps (caps)) ?
+          GST_FLOW_OK : GST_FLOW_NOT_NEGOTIATED;
+      gst_caps_unref (caps);
+    } else {
+      result = gst_harness_push (h, make_input_buffer (1));
+    }
+    elapsed = g_get_monotonic_time () - start;
+    g_assert_true (entered);
+    calls = mpp_mock_dec_put_calls () - calls;
+    error = gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR);
+    g_print ("%s admission: %s after %" G_GINT64_FORMAT " us, %u puts, error=%d\n",
+        names[i], gst_flow_get_name (result), elapsed, calls, error != NULL);
+    if (result != (i == 1 ? GST_FLOW_NOT_NEGOTIATED : GST_FLOW_FLUSHING) ||
+        elapsed >= G_USEC_PER_SEC || calls || error)
+      failures++;
+    gst_clear_message (&error);
+    g_assert_true (gst_pad_send_event (sink, gst_event_new_flush_stop (TRUE)));
+    gst_element_set_bus (h->element, NULL);
+    gst_object_unref (bus);
+    stop_decoder (h);
+  }
+  g_assert_cmpuint (failures, ==, 0);
+}
+
+static void
+check_poll_during_flush (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstMppDecClass *klass = (GstMppDecClass *) G_OBJECT_GET_CLASS (h->element);
+  GstBus *bus = gst_bus_new ();
+
+  /* No competing output task: the poll snapshots the already active flush. */
+  gst_element_set_bus (h->element, bus);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_start ()));
+  mpp_mock_dec_set_next_output_result (MPP_ERR_INIT);
+  g_assert_null (klass->poll_mpp_frame (GST_VIDEO_DECODER (h->element), 0));
+  g_assert_null (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR));
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  gst_element_set_bus (h->element, NULL);
+  gst_object_unref (bus);
+  stop_decoder (h);
+}
+
 static gboolean (*video_shutdown) (GstVideoDecoder *, gboolean, GstFlowReturn *);
 
 static gboolean
@@ -2535,6 +2645,7 @@ main (int argc, char **argv)
   }
 
   if (argc == 2 && !strcmp (argv[1], "waits")) {
+    check_flush_after_admission ();
     check_flush_at_shutdown_handoff ();
     check_drain_wait (FALSE);
     check_drain_wait (TRUE);
@@ -2550,6 +2661,7 @@ main (int argc, char **argv)
   }
 
   test_reset_releases_cached_mpp_frame ();
+  check_poll_during_flush ();
   test_packet_ownership_is_decided_before_send ();
   test_put_packet_result_drives_fullness ();
   test_video_drain_classifies_put_packet_errors ();

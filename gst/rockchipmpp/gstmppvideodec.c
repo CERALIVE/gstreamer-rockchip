@@ -275,6 +275,7 @@ gst_mpp_video_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
 failed:
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
   if (generation == g_atomic_int_get (&mppdec->reset_generation) &&
+      !gst_mpp_dec_sink_flushing (decoder) &&
       (!g_atomic_int_get (&mppdec->flushing) || mppdec->draining)) {
     mppdec->task_ret = GST_FLOW_ERROR;
     GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
