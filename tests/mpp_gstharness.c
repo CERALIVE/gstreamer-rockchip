@@ -1222,6 +1222,7 @@ GST_START_TEST(test_jpeg_caps_with_harness) {
   gst_caps_unref(caps);
   gst_object_unref(src);
   gst_harness_teardown(h);
+  gst_object_unref(e);
 }
 GST_END_TEST
 GST_START_TEST(test_video_decoder_caps_truth) {
