@@ -280,6 +280,11 @@ without hardware, but
 NULL→READY fails with a typed error when `/dev/rga` does not pass the shared
 driver-version probe. This probe does not execute a trial composite or check pixels.
 
+`rgacompositor` reads the layout and both rectangles once per composed frame.
+Set both rectangles before switching to `custom`. To resize a live inset,
+shrink it before moving it, then grow it to the final size. A frame can show
+an intermediate size. Odd, empty or out-of-bounds rectangles still fail.
+
 **PiP is still blocked on librga R0 `1.10.1+ceralive.1`.** The OPi-B repair run
 reached the corrected blend request, but R0 returned `IM_STATUS_NOT_SUPPORTED`
 with `errno=0` because its validator rejects an NV12 destination even with an RGB
