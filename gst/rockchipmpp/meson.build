@@ -83,6 +83,23 @@ foreach encoder_test : ['enc-latency', 'enc-restart', 'enc-colorimetry', 'enc-fr
     is_parallel : false)
 endforeach
 
+# Keep real-time silence and slow-peer checks within their own TSan budget.
+enc_stall = executable('enc-stall', '../../tests/check/enc-stall.c',
+  c_args : gst_rockchip_args,
+  include_directories : configinc,
+  dependencies : [gst_dep, gstvideo_dep, gstcheck_dep, mpp_dep],
+  link_with : mock_mpp)
+test('rockchipmpp enc-stall', enc_stall,
+  depends : [rockchipmpp, mock_mpp],
+  env : [
+    'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+    'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-enc-stall.log',
+    'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+    'GST_MPP_ALLOW_CPU_COPY=1',
+  ],
+  workdir : meson.project_build_root(),
+  is_parallel : false)
+
 mpp_allocator_seam = executable('mpp-allocator-seam',
   ['../../tests/mpp_allocator_seam.c', 'gstmppallocator.c'],
   c_args : [gst_rockchip_args, '-Wextra'],

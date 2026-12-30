@@ -229,6 +229,29 @@ GST_START_TEST(test_stride_switch_drains_queued_imports) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_failed_restart_during_stride_drain) {
+  mpp_mock_reset();
+  mpp_mock_enc_reject_input();
+  GstHarness *h = enc_test_harness("mpph264enc",
+      "video/x-raw(memory:DMABuf),format=NV12,width=320,height=240,framerate=30/1");
+  GstBus *bus = gst_bus_new();
+  gst_element_set_bus(h->element, bus);
+  fail_unless_equals_int(gst_harness_push(h, stride_buffer(320, 0)), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_put_rejections, 1));
+  fail_unless(gst_pad_stop_task(GST_VIDEO_ENCODER_SRC_PAD(h->element)));
+  mpp_mock_fail_next_create();
+  mpp_mock_enc_fail_put(1, MPP_ERR_STREAM);
+  mpp_mock_enc_accept_input();
+  fail_unless_equals_int(gst_harness_push(h, stride_buffer(352, 1)), GST_FLOW_ERROR);
+  GstMessage *message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
+  fail_unless(message);
+  gst_message_unref(message);
+  gst_harness_teardown(h);
+  fail_if(gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR));
+  gst_object_unref(bus);
+}
+GST_END_TEST
+
 static Suite *enc_dmabuf_suite(void) {
   Suite *suite = suite_create("enc-dmabuf");
   TCase *test_case = tcase_create("composition-boundary");
@@ -239,6 +262,7 @@ static Suite *enc_dmabuf_suite(void) {
   tcase_add_test(test_case, test_h264_contended_eos_preserves_dmabuf_output);
   tcase_add_test(test_case, test_h265_contended_eos_preserves_dmabuf_output);
   tcase_add_test(test_case, test_stride_switch_drains_queued_imports);
+  tcase_add_test(test_case, test_failed_restart_during_stride_drain);
   suite_add_tcase(suite, test_case);
   return suite;
 }

@@ -138,6 +138,12 @@ struct _GstMppEnc
   gboolean ref_dirty;
 
   MppEncCfg mpp_cfg;
+  /* SET_CFG consumes change flags. Replay only the last accepted values. */
+  GstStructure *settings;
+  GstStructure *applied_settings;
+  MppEncHeaderMode applied_header;
+  MppEncSeiMode applied_sei;
+  guint applied_layers;
 
   /* Sticky for the life of mpp_cfg: set when MPP refuses a config key, which
    * means the plugin's idea of the MPP config surface disagrees with the MPP it

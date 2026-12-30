@@ -1,5 +1,6 @@
 #include "enc-test-common.h"
 #include "../mock_mpp.h"
+#include "../../gst/rockchipmpp/gstmppenc.h"
 
 #define RAW_CAPS "video/x-raw,format=NV12,width=320,height=240,framerate="
 
@@ -162,6 +163,88 @@ GST_START_TEST(test_refusing_both_anti_flicker_names_blocks_start) {
 }
 GST_END_TEST
 
+/* Only this instance refuses a control. The shared mock dispatch is read-only. */
+extern unsigned mpp_mock_enc_ref_cfg_calls(void);
+static MppApi *original;
+static MpiCmd refused;
+static unsigned attempts;
+
+static MPP_RET refuse_once(MppCtx ctx, MpiCmd cmd, MppParam param) {
+  if (cmd == refused && ++attempts == 1)
+    return MPP_NOK;
+  return original->control(ctx, cmd, param);
+}
+
+static void retry_control(MpiCmd cmd) {
+  mpp_mock_reset();
+  GstHarness *h = enc_test_harness("mpph264enc", RAW_CAPS "30/1");
+  GstMppEnc *enc = (GstMppEnc *)h->element;
+  gst_harness_set_drop_buffers(h, FALSE);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  gst_buffer_unref(gst_harness_pull(h));
+  GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+  original = enc->mpi;
+  MppApi api = *original;
+  refused = cmd;
+  attempts = 0;
+  api.control = refuse_once;
+  enc->mpi = &api;
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+  g_object_set(h->element, "header-mode", 1, "sei-mode", 1, "bitrate", 500000,
+               "num-temporal-layers", 2, NULL);
+  GstFlowReturn refusal_flow = enc_test_push(h, 1, 30);
+  int header = enc->applied_header, sei = enc->applied_sei;
+  fail_unless_equals_int(enc_test_push(h, 2, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+  enc->mpi = original;
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+  g_print("control %d attempts=%u refusal_flow=%d header=%d sei=%d\n", cmd, attempts, refusal_flow, header, sei);
+  fail_unless_equals_int(attempts, 2);
+  fail_unless_equals_int(mpp_mock_enc_ref_cfg_calls(), 2);
+  fail_unless_equals_int(refusal_flow, GST_FLOW_NOT_NEGOTIATED);
+  fail_unless_equals_int(header, 0);
+  fail_unless_equals_int(sei, 0);
+  fail_unless_equals_int(enc->applied_header, 1);
+  fail_unless_equals_int(enc->applied_sei, 1);
+  MockEncPicture picture;
+  fail_unless(mpp_mock_enc_picture(1, &picture));
+  fail_unless_equals_int(picture.bitrate, 500000);
+  GstBuffer *output = gst_harness_try_pull(h);
+  fail_unless(output);
+  fail_unless_equals_uint64(GST_BUFFER_PTS(output), gst_util_uint64_scale(2, GST_SECOND, 30));
+  gst_buffer_unref(output);
+  gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_header_retry) { retry_control(MPP_ENC_SET_HEADER_MODE); } GST_END_TEST
+GST_START_TEST(test_sei_retry) { retry_control(MPP_ENC_SET_SEI_CFG); } GST_END_TEST
+GST_START_TEST(test_cfg_retry) { retry_control(MPP_ENC_SET_CFG); } GST_END_TEST
+
+extern void mpp_mock_enc_set_packet_intra(unsigned ordinal, int intra);
+extern unsigned mpp_mock_enc_queued_packets(void);
+extern void mpp_mock_enc_release_packets(unsigned count);
+
+GST_START_TEST(test_pending_header_does_not_relabel_intra) {
+  mpp_mock_reset();
+  mpp_mock_enc_arm_reset_drain();
+  mpp_mock_enc_set_packet_intra(0, TRUE);
+  GstHarness *h = enc_test_harness("mpph264enc", RAW_CAPS "30/1");
+  gst_harness_set_drop_buffers(h, FALSE);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 1));
+  g_object_set(h->element, "header-mode", 1, NULL);
+  mpp_mock_enc_release_packets(1);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  GstBuffer *packet = gst_harness_try_pull(h);
+  fail_unless(packet);
+  fail_if(GST_BUFFER_FLAG_IS_SET(packet, GST_BUFFER_FLAG_HEADER));
+  gst_buffer_unref(packet);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_framerate_suite(void) {
   Suite *suite = suite_create("enc-framerate");
   TCase *tc = tcase_create("rate-control");
@@ -171,6 +254,10 @@ static Suite *enc_framerate_suite(void) {
   tcase_add_test(tc, test_fps_out_overrides_only_the_output_rate);
   tcase_add_test(tc, test_anti_flicker_fallback_is_cached_per_encoder);
   tcase_add_test(tc, test_refusing_both_anti_flicker_names_blocks_start);
+  tcase_add_test(tc, test_header_retry);
+  tcase_add_test(tc, test_sei_retry);
+  tcase_add_test(tc, test_cfg_retry);
+  tcase_add_test(tc, test_pending_header_does_not_relabel_intra);
   suite_add_tcase(suite, tc);
   return suite;
 }

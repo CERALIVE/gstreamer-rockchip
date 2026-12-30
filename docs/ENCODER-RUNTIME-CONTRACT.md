@@ -1,5 +1,16 @@
 # Encoder runtime contract
 
+## Replacement encoder context [EXISTS, host regression]
+
+The restart path reads defaults from the new context and writes the last
+accepted configuration again. MPP consumes change flags, so reusing the old
+object alone lost settings. An incomplete update retries its reference structure
+as well as its rate and mode controls, even after a restart. A requested resize
+stays pending until both MPP and the downstream caps accept it. A failed
+replacement produces one encode error. The task, flush and stop no longer
+call the lost context. `enc-restart` checks the first accepted H.264 and H.265
+picture, failed creation on send and poll, and refused reference restoration.
+
 ## Silent live encoder [EXISTS, host regression]
 
 While work is pending the output loop reports one encode error after two
@@ -22,8 +33,9 @@ after MPP accepts it. `enc-dmabuf` checks both strides on each submission.
 ## Refused encoder settings [EXISTS, host regression]
 
 A refused property update finishes the picture without output and returns
-`NOT_NEGOTIATED`. Its timestamp cannot move to the next packet. Codec validation
-and SET_CFG failures keep the update pending, even without another setter.
+`NOT_NEGOTIATED`. Its timestamp cannot move to the next packet. Codec validation,
+SEI, header and SET_CFG failures keep the update pending without another setter.
+Output flags use the accepted header mode, not a pending request.
 
 ## Cancelled input [EXISTS, host regression]
 
@@ -346,7 +358,7 @@ unparseable line each disable the bridge with one log line and leave encoding
 untouched. An instance the bridge created is removed again on any of those
 paths and on element stop. The bridge is an observer and is never load-bearing.
 
-**What it drives.** Nothing in `gst_mpp_enc_restart_context()` changed. On
+**What it drives.** On
 crossing the threshold the bridge calls the unchanged
 `gst_mpp_enc_handle_runtime_error()` with `MPP_ERR_VPUHW` — libmpp's own "VPU
 hardware error", which is what `mpp_task_error` reports and is neither of the

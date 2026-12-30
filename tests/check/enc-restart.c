@@ -3,6 +3,7 @@
 #include <rockchip/rk_mpi_cmd.h>
 #include <rockchip/rk_venc_cfg.h>
 #include "../mock_mpp.h"
+#include "../../gst/rockchipmpp/gstmppenc.h"
 
 extern int c_RkRgaBlit(void *src, void *dst, void *src1);
 
@@ -456,6 +457,201 @@ GST_START_TEST(test_mock_video_eos_marker_is_bufferless) {
 }
 GST_END_TEST
 
+extern unsigned mpp_mock_enc_reset_generation(void);
+extern void mpp_mock_enc_reject_ref_cfg(int reject);
+
+GST_START_TEST(test_restart_restores_settings) {
+  for (int hevc = 0; hevc <= 1; hevc++) {
+    mpp_mock_reset();
+    GstHarness *h = gst_harness_new(hevc ? "mpph265enc" : "mpph264enc");
+    g_object_set(h->element, "bitrate", 10000000, "rc-mode", 1, "gop", 47,
+                 "zero-copy-pkt", FALSE, "level", hevc ? 153 : 42, NULL);
+    gst_harness_set_src_caps_str(h, "video/x-raw,format=NV12,width=1920,"
+        "height=1080,framerate=60/1,colorimetry=bt709");
+    gst_harness_play(h);
+    mpp_mock_enc_fail_put(1, MPP_ERR_STREAM);
+    GstBuffer *b = gst_buffer_new_allocate(NULL, 1920 * 1080 * 3 / 2, NULL);
+    GST_BUFFER_PTS(b) = 0;
+    GST_BUFFER_DURATION(b) = GST_SECOND / 60;
+    fail_unless_equals_int(gst_harness_push(h, b), GST_FLOW_OK);
+    fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+    guint64 restarts;
+    g_object_get(h->element, "encoder-restarts", &restarts, NULL);
+    fail_unless_equals_uint64(restarts, 1);
+    MockEncPicture pic;
+    fail_unless(mpp_mock_enc_picture(0, &pic));
+    fail_unless_equals_int(pic.width, 1920);
+    fail_unless_equals_int(pic.height, 1080);
+    fail_unless_equals_int(pic.hor_stride, 1920);
+    fail_unless_equals_int(pic.ver_stride, 1080);
+    fail_unless_equals_int(pic.frame_hor_stride, pic.hor_stride);
+    fail_unless_equals_int(pic.frame_ver_stride, pic.ver_stride);
+    fail_unless_equals_int(pic.fps_in_num, 60);
+    fail_unless_equals_int(pic.fps_in_denorm, 1);
+    fail_unless_equals_int(pic.fps_out_num, 60);
+    fail_unless_equals_int(pic.fps_out_denorm, 1);
+    fail_unless_equals_int(pic.bitrate, 10000000);
+    fail_unless_equals_int(hevc ? pic.h265_level : pic.h264_level, hevc ? 153 : 42);
+    GstMppEnc *enc = (GstMppEnc *)h->element;
+    MppEncCfg active;
+    fail_unless_equals_int(mpp_enc_cfg_init(&active), MPP_OK);
+    GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+    fail_unless_equals_int(enc->mpi->control(enc->mpp_ctx, MPP_ENC_GET_CFG, active), MPP_OK);
+    GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+    const char *keys[] = {"prep:format", "prep:colorspace", "prep:colorprim",
+                          "prep:colortrc", "prep:range", "rc:gop"};
+    const int values[] = {MPP_FMT_YUV420SP, 1, 1, 1, MPP_FRAME_RANGE_MPEG, 47};
+    for (guint i = 0; i < G_N_ELEMENTS(keys); i++) {
+      RK_S32 value;
+      fail_unless_equals_int(mpp_enc_cfg_get_s32(active, keys[i], &value), MPP_OK);
+      fail_unless_equals_int(value, values[i]);
+    }
+    mpp_enc_cfg_deinit(active);
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
+static void failed_restart(gboolean poll, gboolean ref_failure) {
+  mpp_mock_reset();
+  GstHarness *h = enc_test_harness("mpph264enc",
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  GstBus *bus = gst_bus_new();
+  gst_element_set_bus(h->element, bus);
+  unsigned destroys = mpp_mock_enc_destroy_calls();
+  if (ref_failure)
+    mpp_mock_enc_reject_ref_cfg(TRUE);
+  else
+    mpp_mock_fail_next_create();
+  if (poll)
+    mpp_mock_enc_fail_get(1, MPP_ERR_STREAM);
+  else
+    mpp_mock_enc_fail_put(1, MPP_ERR_STREAM);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  GstMessage *message = gst_bus_timed_pop_filtered(bus, 3 * GST_SECOND, GST_MESSAGE_ERROR);
+  fail_unless(message, "failed restart posted no error");
+  GError *error = NULL;
+  gst_message_parse_error(message, &error, NULL);
+  fail_unless(g_error_matches(error, GST_STREAM_ERROR, GST_STREAM_ERROR_ENCODE));
+  fail_unless_equals_string(error->message, "failed to restart MPP encoder");
+  g_clear_error(&error);
+  gst_message_unref(message);
+  guint64 restarts;
+  g_object_get(h->element, "encoder-restarts", &restarts, NULL);
+  fail_unless_equals_uint64(restarts, 0);
+  gint64 start = g_get_monotonic_time();
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_start()));
+  fail_unless(gst_harness_push_event(h, gst_event_new_flush_stop(TRUE)));
+  GstSegment segment;
+  gst_segment_init(&segment, GST_FORMAT_TIME);
+  fail_unless(gst_harness_push_event(h, gst_event_new_segment(&segment)));
+  fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_ERROR);
+  gst_harness_teardown(h);
+  fail_unless(g_get_monotonic_time() - start < 3 * G_USEC_PER_SEC);
+  fail_unless_equals_int(mpp_mock_enc_reset_generation(), 1);
+  fail_unless_equals_int(mpp_mock_enc_destroy_calls(), destroys + (ref_failure ? 2 : 1));
+  fail_if(gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR));
+  gst_object_unref(bus);
+}
+
+GST_START_TEST(test_failed_send_restart) { failed_restart(FALSE, FALSE); } GST_END_TEST
+GST_START_TEST(test_failed_poll_restart) { failed_restart(TRUE, FALSE); } GST_END_TEST
+GST_START_TEST(test_rejected_reference_restore) { failed_restart(FALSE, TRUE); } GST_END_TEST
+
+extern unsigned mpp_mock_enc_queued_packets(void);
+extern unsigned mpp_mock_enc_ref_cfg_calls(void);
+extern unsigned mpp_mock_enc_ref_cfg_resets(void);
+
+static void pending_layers(gboolean reject) {
+  mpp_mock_reset();
+  mpp_mock_enc_arm_reset_drain();
+  GstHarness *h = enc_test_harness("mpph264enc",
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 1));
+  g_object_set(h->element, "num-temporal-layers", 2, "bitrate", 2000000000, NULL);
+  fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_NOT_NEGOTIATED);
+  unsigned before = mpp_mock_enc_ref_cfg_calls();
+  mpp_mock_enc_fail_get(1, MPP_ERR_STREAM);
+  guint64 restarts = 0;
+  gint64 deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+  do {
+    g_object_get(h->element, "encoder-restarts", &restarts, NULL);
+    if (!restarts)
+      g_thread_yield();
+  } while (!restarts && g_get_monotonic_time() < deadline);
+  fail_unless_equals_uint64(restarts, 1);
+  fail_unless_equals_int(mpp_mock_enc_ref_cfg_calls(), before + 1);
+  fail_unless_equals_int(mpp_mock_enc_ref_cfg_resets(), 1);
+  mpp_mock_enc_reject_ref_cfg(reject);
+  g_object_set(h->element, "bitrate", 500000, NULL);
+  GstFlowReturn flow = enc_test_push(h, 2, 30);
+  g_print("layer calls before=%u after=%u reject=%d flow=%d\n", before,
+          mpp_mock_enc_ref_cfg_calls(), reject, flow);
+  fail_unless_equals_int(flow, reject ? GST_FLOW_NOT_NEGOTIATED : GST_FLOW_OK);
+  fail_unless_equals_int(mpp_mock_enc_ref_cfg_calls(), before + 2);
+  if (reject) {
+    mpp_mock_enc_reject_ref_cfg(FALSE);
+    fail_unless_equals_int(enc_test_push(h, 3, 30), GST_FLOW_OK);
+    fail_unless_equals_int(mpp_mock_enc_ref_cfg_calls(), before + 3);
+  }
+  fail_unless_equals_int(mpp_mock_enc_ref_cfg_resets(), 1);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  fail_unless_equals_int(((GstMppEnc *)h->element)->applied_layers, 2);
+  gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_pending_layers_survive_restart) { pending_layers(FALSE); } GST_END_TEST
+GST_START_TEST(test_pending_layers_can_still_be_refused) { pending_layers(TRUE); } GST_END_TEST
+
+static MppApi *size_api;
+static guint size_refusals;
+
+static MPP_RET reject_resize(MppCtx ctx, MpiCmd cmd, MppParam param) {
+  if (cmd == MPP_ENC_SET_CFG && size_refusals) {
+    size_refusals--;
+    return MPP_NOK;
+  }
+  return size_api->control(ctx, cmd, param);
+}
+
+GST_START_TEST(test_refused_size_stays_pending) {
+  mpp_mock_reset();
+  mpp_mock_rga_set_enabled(TRUE);
+  GstHarness *h = enc_test_harness("mppvp8enc",
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  GstMppEnc *enc = (GstMppEnc *)h->element;
+  GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+  size_api = enc->mpi;
+  MppApi api = *size_api;
+  api.control = reject_resize;
+  size_refusals = 2;
+  enc->mpi = &api;
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+  g_object_set(h->element, "width", 160, NULL);
+  for (int i = 1; i <= 2; i++)
+    fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_NOT_NEGOTIATED);
+  fail_unless_equals_int(size_refusals, 0);
+  fail_unless_equals_int(enc_test_push(h, 3, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  fail_unless_equals_int(mpp_mock_enc_queued_packets(), 2);
+  MockEncPicture pic;
+  fail_unless(mpp_mock_enc_picture(1, &pic));
+  fail_unless_equals_int(pic.width, 160);
+  GstCaps *caps = gst_pad_get_current_caps(h->sinkpad);
+  int width;
+  fail_unless(caps && gst_structure_get_int(gst_caps_get_structure(caps, 0), "width", &width));
+  fail_unless_equals_int(width, 160);
+  gst_caps_unref(caps);
+  GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+  enc->mpi = size_api;
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 static Suite *enc_restart_suite(void) {
   Suite *suite = suite_create("enc-restart");
   TCase *test_case = tcase_create("restart-budget");
@@ -470,6 +666,13 @@ static Suite *enc_restart_suite(void) {
   tcase_add_test(test_case, test_four_errors_exhaust_three_restart_budget);
   tcase_add_test(test_case,
                  test_get_packet_error_restarts_but_timeout_does_not);
+  tcase_add_test(test_case, test_restart_restores_settings);
+  tcase_add_test(test_case, test_failed_send_restart);
+  tcase_add_test(test_case, test_failed_poll_restart);
+  tcase_add_test(test_case, test_rejected_reference_restore);
+  tcase_add_test(test_case, test_pending_layers_survive_restart);
+  tcase_add_test(test_case, test_pending_layers_can_still_be_refused);
+  tcase_add_test(test_case, test_refused_size_stays_pending);
   suite_add_tcase(suite, test_case);
   return suite;
 }
