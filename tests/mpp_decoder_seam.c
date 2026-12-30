@@ -2239,6 +2239,46 @@ check_group_detach (gboolean refuse)
 }
 
 static void
+caps_freed (gpointer data, GstMiniObject * object)
+{
+  (void) object;
+  g_atomic_int_set ((gint *) data, TRUE);
+}
+
+static void
+wait_for_decoder_pause (GstHarness * h)
+{
+  GstPad *src = GST_VIDEO_DECODER_SRC_PAD (h->element);
+  gint64 until = g_get_monotonic_time () + G_USEC_PER_SEC;
+
+  while (gst_pad_get_task_state (src) != GST_TASK_PAUSED &&
+      g_get_monotonic_time () < until)
+    g_usleep (1000);
+  g_assert_cmpint (gst_pad_get_task_state (src), ==, GST_TASK_PAUSED);
+}
+
+static void
+check_rejected_compression (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstVideoCodecState *state;
+  gint freed = FALSE;
+
+  mpp_mock_dec_set_frame_format (MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V2);
+  mpp_mock_dec_set_output_paused (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  mpp_mock_dec_set_output_paused (FALSE);
+  wait_for_decoder_pause (h);
+  state = gst_video_decoder_get_output_state (GST_VIDEO_DECODER (h->element));
+  g_assert_nonnull (state);
+  gst_mini_object_weak_ref (GST_MINI_OBJECT (state->caps), caps_freed, &freed);
+  gst_video_codec_state_unref (state);
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_NOT_NEGOTIATED);
+  stop_decoder (h);
+  g_assert_true (g_atomic_int_get (&freed));
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -2258,6 +2298,12 @@ main (int argc, char **argv)
   /* The blit the mock library provides is the legacy one. */
   g_setenv ("GST_MPP_RGA_LEGACY_BLIT", "1", TRUE);
   gst_init (&argc, &argv);
+
+  if (argc == 2 && !strcmp (argv[1], "rfbc")) {
+    g_assert_nonnull (g_getenv ("GST_MPP_DEC_FBC_IS_RFBC"));
+    check_rejected_compression ();
+    goto done;
+  }
 
   if (argc == 2 && !strcmp (argv[1], "waits")) {
     check_drain_wait (FALSE);
@@ -2297,6 +2343,7 @@ main (int argc, char **argv)
   test_decoder_allocator_requests_dma32 ();
   check_group_detach (FALSE);
   check_group_detach (TRUE);
+  check_rejected_compression ();
   test_missing_range_comes_from_the_decoded_frame ();
   test_range_switch_keeps_the_held_picture_label ();
   test_refused_picture_at_range_switch_is_released ();

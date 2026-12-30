@@ -778,6 +778,7 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   if (afbc) {
     if (!self->fbc) {
       GST_ERROR_OBJECT (self, "AFBC not supported");
+      gst_video_codec_state_unref (output_state);
       return FALSE;
     }
 
@@ -789,6 +790,7 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   } else if (rfbc) {
     if (!self->fbc) {
       GST_ERROR_OBJECT (self, "RFBC not supported");
+      gst_video_codec_state_unref (output_state);
       return FALSE;
     }
 
