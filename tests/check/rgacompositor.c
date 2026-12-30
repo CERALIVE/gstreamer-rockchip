@@ -2994,6 +2994,28 @@ GST_START_TEST (test_unavailable_backend_fails_ready_but_factory_remains)
 }
 GST_END_TEST;
 
+GST_START_TEST (test_inset_alpha_reaches_improcess_destination)
+{
+  const guint alpha[] = { 0, 128, 255 };
+  FakeRga fake = { .available = TRUE, .submit_im2d = TRUE };
+  TestHarness test = test_harness_new (&fake, TRUE);
+  GstPad *inset = gst_element_get_static_pad (test.output->element, "sink_1");
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (alpha); i++) {
+    g_object_set (inset, "alpha", alpha[i] / 255.0, NULL);
+    submitted_calls = 0;
+    gst_buffer_unref (push_pair_and_pull_full (&test, 1920, 1080,
+            i * GST_SECOND / 30));
+    fail_unless_equals_int (submitted_calls, 3);
+    fail_unless_equals_int (fake.last_composite.pat_alpha, alpha[i]);
+    fail_unless_equals_int (submitted_dst[2].global_alpha, alpha[i]);
+  }
+  gst_object_unref (inset);
+  test_harness_clear (&test);
+}
+GST_END_TEST;
+
 GST_START_TEST (test_blend_colorimetry_reaches_improcess)
 {
   const struct
@@ -3270,6 +3292,7 @@ rgacompositor_suite (void)
   tcase_add_test (test_case, test_allocator_finalizes_after_composed_teardown);
   tcase_add_test (test_case, test_pad_factory_and_property_contract);
   tcase_add_test (test_case, test_blend_colorimetry_reaches_improcess);
+  tcase_add_test (test_case, test_inset_alpha_reaches_improcess_destination);
   tcase_add_test (test_case, test_primary_color_survives_unconstrained_output);
   tcase_add_test (test_case, test_unconfigured_primary_uses_parent_caps_fallback);
   tcase_add_test (test_case, test_blend_rejects_unrepresentable_colorimetry);
