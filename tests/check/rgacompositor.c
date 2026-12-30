@@ -734,6 +734,8 @@ struct _LayoutEdit
   GMutex *lock;
   gint skip;
   void (*write) (LayoutEdit * edit);
+  GAsyncQueue *removing;
+  GAsyncQueue *removed;
 };
 
 static LayoutEdit *live_edit;
@@ -961,6 +963,76 @@ GST_START_TEST (test_release_enters_parent_without_layout_lock)
   fail_unless (available, "layout mutex held entering parent pad release");
   gst_object_unref (pad);
   gst_object_unref (element);
+}
+GST_END_TEST;
+
+static void
+inset_removing (GstChildProxy * proxy, GObject * child, const gchar * name,
+    LayoutEdit * edit)
+{
+  (void) proxy;
+  (void) name;
+  if (child == G_OBJECT (edit->inset))
+    g_async_queue_push (edit->removing, edit);
+}
+
+static gpointer
+remove_inset (gpointer data)
+{
+  LayoutEdit *edit = data;
+
+  gst_element_release_request_pad (edit->element, edit->inset);
+  g_async_queue_push (edit->removed, g_thread_self ());
+  return NULL;
+}
+
+/* Rendering owns the video aggregator lock. Resume it only once the
+ * release thread reaches child-removed, just before the parent call. */
+static void
+start_removal (LayoutEdit * edit)
+{
+  g_thread_new ("remove-inset", remove_inset, edit);
+  fail_unless (g_async_queue_timeout_pop (edit->removing,
+          5 * G_USEC_PER_SEC) == edit);
+}
+
+GST_START_TEST (test_remove_inset_before_and_after_layout_read)
+{
+  guint order;
+
+  for (order = 0; order < 2; order++) {
+    FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .composite_result = IM_STATUS_SUCCESS };
+    TestHarness test = test_harness_new (&fake, TRUE);
+    GstElement *element = test.output->element;
+    LayoutEdit edit = {
+      .element = element,
+      .inset = gst_element_get_static_pad (element, "sink_1"),
+      .tester = g_thread_self (),
+      .removing = g_async_queue_new (),
+      .removed = g_async_queue_new (),
+    };
+    GThread *thread;
+    gulong handler = g_signal_connect (element, "child-removed",
+        G_CALLBACK (inset_removing), &edit);
+
+    gst_buffer_unref (push_pair_and_pull (&test));
+    arm_live_edit (&edit, order == 0 ? GST_OBJECT_GET_LOCK (element) :
+        rgacompositor_layout_mutex (element), start_removal);
+    push_layout_pair (&test, GST_SECOND / 30);
+    thread = g_async_queue_timeout_pop (edit.removed, 5 * G_USEC_PER_SEC);
+    fail_unless (thread != NULL, "inset removal blocked %s layout read",
+        order == 0 ? "before" : "after");
+    g_thread_join (thread);
+    fail_unless (gst_element_get_static_pad (element, "sink_1") == NULL);
+    gst_buffer_unref (gst_harness_pull (test.output));
+    fail_unless_equals_int (fake.composite_calls, 2);
+    g_signal_handler_disconnect (element, handler);
+    gst_object_unref (edit.inset);
+    test_harness_clear (&test);
+    g_async_queue_unref (edit.removing);
+    g_async_queue_unref (edit.removed);
+  }
 }
 GST_END_TEST;
 
@@ -3075,6 +3147,7 @@ rgacompositor_suite (void)
 
   tcase_set_timeout (test_case, 30);
   tcase_add_test (test_case, test_release_enters_parent_without_layout_lock);
+  tcase_add_test (test_case, test_remove_inset_before_and_after_layout_read);
   tcase_add_test (test_case, test_pad_notifications_can_read_layout);
   tcase_add_test (test_case, test_custom_resize_keeps_sampled_rectangle);
   tcase_add_test (test_case, test_preset_keeps_sampled_layout_until_custom);
