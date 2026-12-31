@@ -37,7 +37,16 @@
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
 
 #define parent_class gst_mpp_dec_parent_class
-G_DEFINE_ABSTRACT_TYPE (GstMppDec, gst_mpp_dec, GST_TYPE_VIDEO_DECODER);
+typedef struct
+{
+  guint decoder_errors;
+  guint discards;
+  guint missing_buffers;
+  guint unmatched_timestamps;
+} GstMppDecPrivate;
+
+G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (GstMppDec, gst_mpp_dec,
+    GST_TYPE_VIDEO_DECODER);
 
 #define GST_MPP_DEC_GET_CLASS(obj) (G_TYPE_INSTANCE_GET_CLASS ((obj), \
     GST_TYPE_MPP_DEC, GstMppDecClass))
@@ -428,9 +437,11 @@ static gboolean
 gst_mpp_dec_start (GstVideoDecoder * decoder)
 {
   GstMppDec *self = GST_MPP_DEC (decoder);
+  GstMppDecPrivate *drops = gst_mpp_dec_get_instance_private (self);
 
   GST_DEBUG_OBJECT (self, "starting");
 
+  memset (drops, 0, sizeof (*drops));
   gst_video_info_init (&self->info);
 
   if (mpp_create (&self->mpp_ctx, &self->mpi))
@@ -1519,10 +1530,18 @@ gst_mpp_dec_update_interlace_mode (GstVideoDecoder * decoder,
 }
 
 static void
+gst_mpp_dec_count_drop (GstMppDec * self, const gchar * reason, guint * count)
+{
+  (*count)++;
+  GST_DEBUG_OBJECT (self, "drop picture: %s (count=%u)", reason, *count);
+}
+
+static void
 gst_mpp_dec_loop (GstVideoDecoder * decoder)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstMppDec *self = GST_MPP_DEC (decoder);
+  GstMppDecPrivate *drops = gst_mpp_dec_get_instance_private (self);
   GstVideoCodecFrame *frame;
   GstBuffer *buffer;
   MppFrame mframe;
@@ -1566,11 +1585,19 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
   if (g_atomic_int_get (&self->flushing) && !self->draining)
     goto drop;
 
-  if (!mpp_frame_get_buffer (mframe))
-    goto error;
+  if (!mpp_frame_get_buffer (mframe)) {
+    gst_mpp_dec_count_drop (self, "missing buffer", &drops->missing_buffers);
+    goto drop;
+  }
 
-  if (mpp_frame_get_discard (mframe) || mpp_frame_get_errinfo (mframe))
-    goto error;
+  if (mpp_frame_get_errinfo (mframe)) {
+    gst_mpp_dec_count_drop (self, "decoder error", &drops->decoder_errors);
+    goto drop;
+  }
+  if (mpp_frame_get_discard (mframe)) {
+    gst_mpp_dec_count_drop (self, "discard flag", &drops->discards);
+    goto drop;
+  }
 
   if (self->info_change_pending || (!self->convert &&
           gst_mpp_frame_info_changed (self->mpp_frame, mframe))
@@ -1684,7 +1711,8 @@ info_change:
   GST_INFO_OBJECT (self, "video info changed");
   goto out;
 no_frame:
-  GST_WARNING_OBJECT (self, "no matched frame");
+  gst_mpp_dec_count_drop (self, "unmatched timestamp",
+      &drops->unmatched_timestamps);
   goto out;
 error:
   GST_WARNING_OBJECT (self, "can't process this frame");

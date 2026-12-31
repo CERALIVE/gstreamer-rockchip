@@ -2973,6 +2973,67 @@ check_failed_format_drain (gboolean jpeg)
 }
 
 static void
+capture_video_drop (GstDebugCategory * category, GstDebugLevel level,
+    const gchar * file, const gchar * function, gint line, GObject * object,
+    GstDebugMessage * message, gpointer data)
+{
+  const gchar *text;
+
+  if (level != GST_LEVEL_DEBUG ||
+      strcmp (gst_debug_category_get_name (category), "mppdec"))
+    return;
+  text = gst_debug_message_get (message);
+  if (g_str_has_prefix (text, "drop picture: "))
+    g_async_queue_push (data, g_strdup (text));
+}
+
+static void
+check_video_drop_reasons (void)
+{
+  static const gchar *reasons[] = {
+    "decoder error", "discard flag", "missing buffer", "unmatched timestamp"
+  };
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  GAsyncQueue *messages = g_async_queue_new_full (g_free);
+  guint i;
+
+  g_object_set (h->element, "ignore-error", FALSE, NULL);
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  gst_harness_set_src_caps_str (h, H264_BYTE_STREAM_CAPS);
+  gst_debug_set_threshold_for_name ("mppdec", GST_LEVEL_DEBUG);
+  gst_debug_add_log_function (capture_video_drop, messages, NULL);
+  for (i = 0; i < 2 * G_N_ELEMENTS (reasons); i++) {
+    guint reason = i % G_N_ELEMENTS (reasons);
+    GstBuffer *input;
+    gchar *actual, *expected;
+
+    /* Hold the mock until the header-only input has left the pending list.
+     * Its unsolicited output then has no frame to match. */
+    mpp_mock_dec_set_output_paused (TRUE);
+    mpp_mock_dec_set_output_buffers (reason != 2);
+    mpp_mock_dec_plan_flags (i, reason == 0, reason == 1, FALSE);
+    input = reason == 3 ? make_fixture_input_buffer (
+        h264_parameter_sets_bytestream, sizeof (h264_parameter_sets_bytestream),
+        input_pts (i)) : make_input_buffer (i);
+    g_assert_cmpint (gst_harness_push (h, input), ==, GST_FLOW_OK);
+    mpp_mock_dec_set_output_paused (FALSE);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+    actual = g_async_queue_try_pop (messages);
+    expected = g_strdup_printf ("drop picture: %s (count=%u)", reasons[reason],
+        i / (guint) G_N_ELEMENTS (reasons) + 1);
+    g_assert_cmpstr (actual, ==, expected);
+    g_free (actual);
+    g_free (expected);
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  g_assert_null (gst_harness_try_pull (h));
+  g_assert_null (g_async_queue_try_pop (messages));
+  gst_debug_remove_log_function_by_data (messages);
+  g_async_queue_unref (messages);
+  stop_decoder (h);
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -2992,6 +3053,11 @@ main (int argc, char **argv)
   /* The blit the mock library provides is the legacy one. */
   g_setenv ("GST_MPP_RGA_LEGACY_BLIT", "1", TRUE);
   gst_init (&argc, &argv);
+
+  if (argc == 2 && !strcmp (argv[1], "video-policy")) {
+    check_video_drop_reasons ();
+    goto done;
+  }
 
   if (argc == 2 && !strcmp (argv[1], "rfbc")) {
     g_assert_nonnull (g_getenv ("GST_MPP_DEC_FBC_IS_RFBC"));

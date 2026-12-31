@@ -195,6 +195,17 @@ test('rockchipmpp decoder JPEG waits', decoder_seam,
   workdir : meson.project_build_root(),
   is_parallel : false)
 
+test('rockchipmpp decoder video policy', decoder_seam,
+  args : ['video-policy'],
+  depends : [rockchipmpp, mock_mpp],
+  env : [
+    'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+    'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-video-policy.log',
+    'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+  ],
+  workdir : meson.project_build_root(),
+  is_parallel : false)
+
 test('rockchipmpp decoder rejected RFBC', decoder_seam,
   args : ['rfbc'],
   depends : [rockchipmpp, mock_mpp],
