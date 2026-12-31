@@ -1607,7 +1607,10 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
    * lock before GST_MPP_ENC_LOCK drops it: otherwise the output task can see
    * flushing without draining and discard an EOS packet in that window. */
   self->draining = TRUE;
-  self->drain_deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+  /* Flush and stop reserve half their budget for packets released by reset. */
+  self->drain_limit = drain ? MPP_ENC_LIVE_NO_PROGRESS_US :
+      MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
+  self->drain_deadline = g_get_monotonic_time () + self->drain_limit;
 
   /* Publish before taking mutex: handle_frame may be waiting for capacity. */
   g_atomic_int_set (&self->flushing, TRUE);
@@ -1631,6 +1634,11 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
   self->mpi->reset (self->mpp_ctx);
 
   /* MPP can leave packets queued across reset, even after an empty poll. */
+  if (drain)
+    self->drain_deadline =
+        g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
+  else
+    self->drain_deadline += MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
   do {
     if (gst_mpp_enc_poll_packet_locked (encoder))
       self->drain_deadline =
@@ -2691,25 +2699,34 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
       self->admitted_generation == g_atomic_int_get (&self->flush_generation) &&
       GST_MPP_ENC_PENDING (encoder) &&
       g_get_monotonic_time () - self->last_progress >=
-      MPP_ENC_LIVE_NO_PROGRESS_US) {
-    /* Reset can itself block indefinitely on a silent context. */
-    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
-    GST_ELEMENT_ERROR (self, STREAM, ENCODE,
-        ("encoder returned nothing for 2 s"),
-        ("%d pictures pending", GST_MPP_ENC_PENDING (encoder)));
-    goto out;
-  }
+      MPP_ENC_LIVE_NO_PROGRESS_US)
+    goto stalled;
 
   if (GST_MPP_ENC_FLUSHING (encoder) && GST_MPP_ENC_PENDING (encoder) &&
       !packet_progress) {
+    gboolean wait_for_output = self->drain_limit == MPP_ENC_LIVE_NO_PROGRESS_US;
+
+    /* Only the send attempt above can distinguish a queued final picture
+     * from refused input. Polling alone cannot submit it. */
+    if (GST_MPP_ENC_PENDING (encoder) == (gint) g_list_length (self->frames)) {
+      g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
+      goto out;
+    }
+
     do {
       g_usleep (1000);
       packet_progress = gst_mpp_enc_poll_packet_locked (encoder);
-      /* Reserve half the same no-progress budget for post-reset polls. */
-    } while (!packet_progress && g_get_monotonic_time () +
-        MPP_ENC_DRAIN_NO_PROGRESS_US / 2 < self->drain_deadline);
+      if (wait_for_output && self->admitted_generation !=
+          g_atomic_int_get (&self->flush_generation)) {
+        wait_for_output = FALSE;
+        break;
+      }
+    } while (!packet_progress
+        && g_get_monotonic_time () < self->drain_deadline);
 
     if (!packet_progress) {
+      if (wait_for_output)
+        goto stalled;
       GST_WARNING_OBJECT (self,
           "pausing encoder drain with %d pending frames after no output progress",
           GST_MPP_ENC_PENDING (encoder));
@@ -2717,8 +2734,15 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
     }
   }
   if (packet_progress && self->draining)
-    self->drain_deadline =
-        g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+    self->drain_deadline = g_get_monotonic_time () + self->drain_limit;
+  goto out;
+
+stalled:
+  /* Reset can itself block indefinitely on a silent context. */
+  g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
+  GST_ELEMENT_ERROR (self, STREAM, ENCODE,
+      ("encoder returned nothing for 2 s"),
+      ("%d pictures pending", GST_MPP_ENC_PENDING (encoder)));
 
 out:
   if (self->task_ret != GST_FLOW_OK) {

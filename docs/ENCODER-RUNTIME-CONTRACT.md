@@ -85,6 +85,13 @@ but if no picture remains outstanding the next segment can accept input.
 
 ## EOS drain admission [EXISTS — host regression]
 
+At end of stream or a format change, the encoder waits up to two seconds
+for the next packet. Each packet renews the wait. If no packet arrives,
+the encoder posts an encode error before calling MPP reset, which can
+itself block. A flush cancels the wait without reporting a stall.
+`enc-stall` checks that an 80 ms delay keeps the last picture and that
+the error reaches the bus before a stuck reset returns.
+
 `gst_mpp_enc_reset()` publishes its existing always-drain policy while holding
 the video encoder stream lock, **before** publishing `flushing` and releasing
 the stream lock to acquire the encoder mutex. The early flushing notification
@@ -108,8 +115,7 @@ copy/drop/rejection assertions remain enforced. Restoring the old assignment
 order fails both cases on arm64 Bookworm/GStreamer 1.22.0 **and**
 Trixie/GStreamer 1.26.2. No sleep is used as evidence of packet completion.
 
-This changes neither the bounded drain budget nor MPP calls, buffers, package
-pins or DMA handling. The converter's separate five-second stop bound,
+The converter's separate five-second stop bound,
 two-second diagnostic and terminal-fence-owned reaper are untouched. Host mock
 coverage is not hardware or release qualification.
 
