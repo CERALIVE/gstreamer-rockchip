@@ -13,6 +13,42 @@ if [[ ${1:-} == rkximage ]]; then
   exit "$3"
 fi
 
+if [[ ${1:-} == fixture && $fault == stall_* ]]; then
+  if [[ ${2:-} == --list-tests ]]; then
+    names=(test_silent_chip test_refusing_chip test_idle_then_temporary_silence
+      test_slow_peer_is_not_chip_silence test_reset_first_poll_miss_does_not_cross_segments)
+    if [[ $fault != stall_six ]]; then names+=(test_flush_poll_error_allows_new_segment); fi
+    names+=(test_unresolved_reset_blocks_new_input)
+    case "$fault" in
+      stall_short) names=("${names[@]:0:5}") ;;
+      stall_duplicate) names[5]=${names[4]} ;;
+    esac
+    printf 'Test: %s\n' "${names[@]}"
+    echo 'Running suite(s): enc-stall'
+    echo '100%: Checks: 0, Failures: 0, Errors: 0'
+    echo 'Check suite enc_stall ran in 0.000s (tests failed: 0)'
+    exit 0
+  fi
+  [[ -n ${GST_CHECKS:-} ]] || { echo 'unsplit enc-stall' >&2; exit 124; }
+  printf '%s\n' "$GST_CHECKS" >> dispatched
+  IFS=, read -ra names <<< "$GST_CHECKS"
+  if [[ ${names[0]} == test_slow_peer_is_not_chip_silence ]]; then
+    case "$fault" in
+      stall_missing) unset 'names[2]' ;;
+      stall_repeat) names[2]=${names[1]} ;;
+      stall_overlap) names[2]=test_silent_chip ;;
+      stall_error) exit 66 ;;
+    esac
+  fi
+  {
+    echo 'Running suite enc-stall'
+    printf '../tests/check/enc-stall.c:123:P:progress:%s:0: Passed\n' "${names[@]}"
+    echo 'Results for all suites run:'
+    echo "100%: Checks: ${#names[@]}, Failures: 0, Errors: 0"
+  } > "$CK_LOG_FILE_NAME"
+  exit 0
+fi
+
 if [[ ${1:-} == fixture && $fault == rga_* ]]; then
   if [[ ${2:-} == --list-tests ]]; then
     names=(test_{1..152} "$before" "$solo" "$after" test_{156..163} "$loop")
@@ -141,6 +177,7 @@ check() {
   local status=0 name='rockchipmpp GstHarness factories and caps'
   export fault=$1
   mkdir "$fault"
+  if [[ $fault == stall_* ]]; then name='rockchipmpp enc-stall'; fi
   if [[ $fault == rga_* ]]; then name='rockchiprga rgaconvert negotiation and DMA-BUF transform'; fi
   if [[ $fault == rga_stale ]]; then : > "$fault/rgaconvert-2.log"; fi
   if [[ $fault == rga_stale_inventory ]]; then : > "$fault/rgaconvert.executed"; fi
@@ -154,6 +191,19 @@ check() {
     exit 1
   fi
 }
+check stall_six 0
+check stall_seven 0
+first=test_silent_chip,test_refusing_chip,test_idle_then_temporary_silence
+second=test_slow_peer_is_not_chip_silence,test_reset_first_poll_miss_does_not_cross_segments
+last=test_unresolved_reset_blocks_new_input
+printf '%s\n' "$first" "$second,$last" | diff -u - stall_six/dispatched
+printf '%s\n' "$first" "$second,test_flush_poll_error_allows_new_segment,$last" | diff -u - stall_seven/dispatched
+for fault in stall_short stall_duplicate stall_missing stall_repeat stall_overlap; do
+  check "$fault" 1
+done
+check stall_error 66
+echo 'TSan enc-stall scheduling checks passed'
+
 check complete 0
 check current 0
 {
