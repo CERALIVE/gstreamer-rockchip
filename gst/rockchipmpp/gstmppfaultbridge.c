@@ -148,6 +148,25 @@ gst_mpp_fault_correlator_mark_resolved (GstMppFaultCorrelator * corr)
   corr->owned_resolved = TRUE;
 }
 
+void
+gst_mpp_fault_correlator_close_sessions (GstMppFaultCorrelator * corr)
+{
+  corr->n_closed = corr->n_owned;
+}
+
+static gboolean
+gst_mpp_fault_session_closed (const GstMppFaultCorrelator * corr,
+    guint32 session)
+{
+  guint i;
+
+  for (i = 0; i < corr->n_closed; i++) {
+    if (corr->owned[i] == session)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 gboolean
 gst_mpp_fault_correlator_add_session (GstMppFaultCorrelator * corr,
     guint32 session)
@@ -161,6 +180,8 @@ gst_mpp_fault_correlator_add_session (GstMppFaultCorrelator * corr,
     memmove (&corr->owned[0], &corr->owned[1],
         (GST_MPP_FAULT_MAX_OWNED_SESSIONS - 1) * sizeof (corr->owned[0]));
     corr->n_owned--;
+    if (corr->n_closed > 0)
+      corr->n_closed--;
   }
 
   corr->owned[corr->n_owned++] = session;
@@ -359,6 +380,8 @@ gst_mpp_fault_correlator_feed_line (GstMppFaultCorrelator * corr,
     }
 
     corr->owned_faults++;
+    if (gst_mpp_fault_session_closed (corr, faulted_session))
+      return GST_MPP_FAULT_LINE_FAULT_HANDLED;
     return GST_MPP_FAULT_LINE_FAULT_OWNED;
   }
 
@@ -691,6 +714,11 @@ gst_mpp_fault_bridge_resolve_sessions (GstMppFaultBridge * bridge,
   if (bridge == NULL)
     return 0;
 
+  /* Before anything can fail: a restart answered these faults either way. */
+  gst_mpp_fault_correlator_close_sessions (&bridge->corr);
+  bridge->window_started = 0;
+  bridge->window_faults = 0;
+
   tids = gst_mpp_fault_read_own_tids ();
   if (tids == NULL) {
     GST_WARNING_OBJECT (parent, "cannot read /proc/self/task");
@@ -782,6 +810,10 @@ gst_mpp_fault_bridge_poll (GstMppFaultBridge * bridge, GstObject * parent)
               "kernel reported an RKVENC task error on one of our sessions");
           if (gst_mpp_fault_account (bridge, now))
             crossed = TRUE;
+          break;
+        case GST_MPP_FAULT_LINE_FAULT_HANDLED:
+          GST_DEBUG_OBJECT (parent,
+              "ignoring RKVENC task error that a restart already handled");
           break;
         case GST_MPP_FAULT_LINE_FAULT_FOREIGN:
           GST_DEBUG_OBJECT (parent,

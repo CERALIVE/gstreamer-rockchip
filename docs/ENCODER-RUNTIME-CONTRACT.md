@@ -284,6 +284,29 @@ element lifetime.
 
 In H.264 and H.265 mock tests, an empty packet triggered one restart and a key picture unless rate control allowed drops.
 
+**With H.264 at 30 to 60 fps, MPP often still crashes after a failed picture.**
+By the time the failure is reported, MPP already holds the next pictures, and the
+plugin cannot take them back. Runs that survived one failed picture, using the
+pinned MPP and a simulated two-core chip:
+
+| H.264 frame rate | Survived |
+|---|---|
+| 15 and 25 fps | 31 of 32 |
+| 30 fps | 13 of 36 |
+| 50 fps | 13 of 36 |
+| 60 fps | 9 of 36 |
+
+H.265 survived all 80 runs from 15 to 60 fps. No board has measured this. Only a
+repair in MPP removes the crash.
+
+**Re-check when MPP is upgraded.** The decision was to ship 1.15 with this limit.
+With the new MPP, check:
+
+- whether H.264 still crashes after a failed picture at 30 to 60 fps;
+- whether the plugin still needs to rebuild the encoder after a failed picture.
+
+Then update or remove this limit, and the rebuild if it is no longer needed.
+
 MPP owns each accepted input until it returns the packet for that picture. The
 pinned MPP returns a failed picture without `KEY_INPUT_FRAME`, but it copies the
 input's PTS to the packet first. The encoder therefore sets that PTS to the frame
@@ -416,6 +439,11 @@ Polling happens on the output task thread under the stream lock, the same
 context as the two pre-existing call sites, so no new concurrency is
 introduced. It is rate limited to 100 Hz and bounded to 64 KiB per poll.
 
+One failure can reach the plugin twice: as an empty packet and as a kernel fault.
+A restart answers every fault on the session it closes, so those faults still show
+in `kernel-faults` but no longer count toward the threshold. Faults on the new
+session count from zero.
+
 `kernel-faults` is a new read-only `guint64` reporting RKVENC task errors the
 kernel attributed to this element's own sessions. It is additive, like the
 three conversion counters and `encoder-restarts`, and exists so a board
@@ -427,10 +455,10 @@ faulting task then fails to complete and the ~500 ms timeout worker produces
 the `mpp_task_error`. The signal arrives, late, as a timeout — good enough for
 recovery, wrong to call IOMMU fault detection.
 
-**Proof boundary.** `tests/check/fault-bridge.c` (21 cases) drives the
+**Proof boundary.** `tests/check/fault-bridge.c` (23 cases) drives the
 correlator and the real reader with synthetic trace lines in the exact
 `TP_printk` shapes and with a real fd on a real file;
-`tests/check/enc-fault-bridge.c` (4 cases) drives the shipped `mpph264enc`
+`tests/check/enc-fault-bridge.c` (7 cases) drives the shipped `mpph264enc`
 through a synthetic tracefs and asserts `encoder-restarts` moves for an owned
 fault and does **not** move for a foreign or unjoinable one, with a positive
 control in the same element and run. Both suites are mutation-verified.

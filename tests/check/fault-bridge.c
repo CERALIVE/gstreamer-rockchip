@@ -422,6 +422,34 @@ GST_START_TEST(test_owned_session_set_unions_and_is_bounded) {
 
 GST_END_TEST;
 
+/* A restart answers every fault on the sessions it closes. Those faults are
+ * still ours, so they stay in the counter. */
+GST_START_TEST(test_closed_session_fault_is_handled) {
+  guint i;
+
+  setup_resolved_owner(11);
+  feed(QUEUED(41, 11));
+  feed(CORE_SEL(41, 0));
+  gst_mpp_fault_correlator_close_sessions(&corr);
+  gst_mpp_fault_correlator_add_session(&corr, 12);
+  fail_unless_equals_int(feed(ERROR(41, 0)), GST_MPP_FAULT_LINE_FAULT_HANDLED);
+  fail_unless_equals_uint64(corr.owned_faults, 1);
+  fail_unless_equals_uint64(corr.foreign_faults, 0);
+
+  /* Dropping the oldest session must not close the newest one. */
+  for (i = 0; i < GST_MPP_FAULT_MAX_OWNED_SESSIONS + 8; i++) {
+    gst_mpp_fault_correlator_close_sessions(&corr);
+    gst_mpp_fault_correlator_add_session(&corr, 100 + i);
+  }
+  gst_mpp_fault_correlator_close_sessions(&corr);
+  gst_mpp_fault_correlator_add_session(&corr, 13);
+  feed(QUEUED(42, 13));
+  feed(CORE_SEL(42, 0));
+  fail_unless_equals_int(feed(ERROR(42, 0)), GST_MPP_FAULT_LINE_FAULT_OWNED);
+}
+
+GST_END_TEST;
+
 /* ------------------------------------------------------------ bridge arming */
 
 static gchar *make_instance(gboolean with_events) {
@@ -714,6 +742,7 @@ static Suite *fault_bridge_suite(void) {
   tcase_add_test(sessions, test_summary_ignores_non_rkvenc_devices);
   tcase_add_test(sessions, test_summary_parses_defensively);
   tcase_add_test(sessions, test_owned_session_set_unions_and_is_bounded);
+  tcase_add_test(sessions, test_closed_session_fault_is_handled);
   suite_add_tcase(suite, sessions);
 
   tcase_add_test(bridge, test_bridge_is_off_unless_explicitly_enabled);

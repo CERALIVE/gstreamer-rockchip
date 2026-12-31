@@ -1543,7 +1543,8 @@ gst_mpp_enc_handle_runtime_error (GstVideoEncoder * encoder,
    * fault would read as UNATTRIBUTED. Re-resolving here is safe because the
    * new session was just opened by this very thread; the bridge unions the
    * result rather than replacing it, so a summary read that misses an
-   * already-known session cannot un-own it. */
+   * already-known session cannot un-own it. Faults on the closed session no
+   * longer count, or this failure would ask for a second restart. */
   if (restarted && self->fault_bridge)
     gst_mpp_fault_bridge_resolve_sessions (self->fault_bridge,
         GST_OBJECT (self));
@@ -2504,8 +2505,9 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   if (!self->frames)
     return FALSE;
 
-  /* Give a late packet a chance to report failure before feeding MPP
-   * another picture. Never wait for output if nothing was submitted. */
+  /* At low frame rates a late packet can report failure before MPP gets
+   * another picture. Above 25 fps MPP already holds the next ones.
+   * Never wait for output if nothing was submitted. */
   if (!GST_MPP_ENC_FLUSHING (encoder) &&
       (self->mpp_type == MPP_VIDEO_CodingAVC ||
           self->mpp_type == MPP_VIDEO_CodingHEVC) &&

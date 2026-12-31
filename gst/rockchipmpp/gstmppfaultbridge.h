@@ -76,6 +76,9 @@ typedef enum
   GST_MPP_FAULT_LINE_RETIRED,
   /* mpp_task_error resolved to a session this encoder owns. */
   GST_MPP_FAULT_LINE_FAULT_OWNED,
+  /* mpp_task_error resolved to a session of ours that a restart has closed.
+   * That restart already answered it, so it is reported but not acted on. */
+  GST_MPP_FAULT_LINE_FAULT_HANDLED,
   /* mpp_task_error resolved to a session belonging to somebody else. */
   GST_MPP_FAULT_LINE_FAULT_FOREIGN,
   /* mpp_task_error could not be resolved to any session at all. Never acted
@@ -105,6 +108,9 @@ typedef struct
 
   guint32 owned[GST_MPP_FAULT_MAX_OWNED_SESSIONS];
   guint n_owned;
+  /* The oldest n_closed of those belong to contexts a restart destroyed. The
+   * kernel never reuses a session index. */
+  guint n_closed;
   /* FALSE until ownership has been resolved at least once. While FALSE every
    * fault is UNATTRIBUTED, because "we do not know whose this is" must never
    * read as "ours". */
@@ -124,6 +130,7 @@ gboolean gst_mpp_fault_correlator_add_session (GstMppFaultCorrelator * corr,
 gboolean gst_mpp_fault_correlator_owns_session (const GstMppFaultCorrelator *
     corr, guint32 session);
 void gst_mpp_fault_correlator_mark_resolved (GstMppFaultCorrelator * corr);
+void gst_mpp_fault_correlator_close_sessions (GstMppFaultCorrelator * corr);
 GstMppFaultLineVerdict gst_mpp_fault_correlator_feed_line (GstMppFaultCorrelator
     * corr, const gchar * line);
 
@@ -146,7 +153,11 @@ void gst_mpp_fault_bridge_free (GstMppFaultBridge * bridge);
  * set. Called once at start and again after each successful context restart,
  * which creates a new session with a new index. Union rather than replace: the
  * summary's pid is a TID that can die while the session lives, so a later read
- * may legitimately fail to see a session we already know is ours. */
+ * may legitimately fail to see a session we already know is ours.
+ *
+ * The sessions known before the call are closed first and the fault count starts
+ * again: the restart already answered their faults, including those still unread
+ * in trace_pipe. */
 guint gst_mpp_fault_bridge_resolve_sessions (GstMppFaultBridge * bridge,
     GstObject * parent);
 
