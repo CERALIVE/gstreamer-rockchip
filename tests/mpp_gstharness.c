@@ -82,7 +82,7 @@ typedef struct {
   atomic_int started;
   atomic_int done;
   gboolean result;
-} FlushStart;
+} FlushRequest;
 
 /* gst_mpp_enc_handle_frame() only queues the frame and broadcasts; the
  * mpp_frame_set_buffer() call happens later on the encoder's srcpad task
@@ -136,14 +136,25 @@ static gpointer push_blocked_frame(gpointer data) {
   return NULL;
 }
 
-static gpointer send_flush_start(gpointer data) {
-  FlushStart *flush = data;
+/* Exercise reset ordering without FLUSH_START waking the push first. */
+static gpointer flush_encoder(gpointer data) {
+  FlushRequest *flush = data;
   GstVideoEncoder *encoder = GST_VIDEO_ENCODER(flush->harness->element);
   GstVideoEncoderClass *klass = GST_VIDEO_ENCODER_GET_CLASS(encoder);
   atomic_store(&flush->started, 1);
   GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
   flush->result = klass->flush(encoder);
   GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+  atomic_store(&flush->done, 1);
+  return NULL;
+}
+
+static gpointer send_flush_events(gpointer data) {
+  FlushRequest *flush = data;
+  atomic_store(&flush->started, 1);
+  flush->result =
+      gst_harness_push_event(flush->harness, gst_event_new_flush_start()) &&
+      gst_harness_push_event(flush->harness, gst_event_new_flush_stop(TRUE));
   atomic_store(&flush->done, 1);
   return NULL;
 }
@@ -545,7 +556,7 @@ GST_START_TEST(test_missing_oldest_frame_drops_rc_packet_safely) {
 }
 GST_END_TEST
 
-GST_START_TEST(test_flush_wakes_pending_full_frame) {
+static void check_pending_full_flush(GThreadFunc flush_func) {
   const guint max_pending = 4;
   const gint64 wake_deadline_us = G_USEC_PER_SEC;
   mpp_mock_reset();
@@ -574,19 +585,31 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
   fail_unless(wait_for_atomic(&push.started, G_USEC_PER_SEC),
               "extra push thread did not start");
 
+  /* The frame is listed before handle_frame takes the encoder mutex. Once
+   * converted, it releases the stream lock at the pending-full wait. */
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER(h->element);
   gint64 frame_deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
-  while (encoder_frame_count(h->element) < max_pending + 1 &&
-         g_get_monotonic_time() < frame_deadline)
-    g_usleep(1000);
+  gboolean converted = FALSE;
+  do {
+    GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
+    GstVideoCodecFrame *frame = gst_video_encoder_get_frame(encoder, max_pending);
+    if (frame) {
+      converted = frame->output_buffer != NULL;
+      gst_video_codec_frame_unref(frame);
+    }
+    GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+    if (!converted)
+      g_usleep(1000);
+  } while (!converted && g_get_monotonic_time() < frame_deadline);
+  fail_unless(converted, "extra frame did not reach the pending-full wait");
   fail_unless_equals_int(encoder_frame_count(h->element), max_pending + 1);
   fail_unless(!atomic_load(&push.done),
               "extra frame did not block at the pending-full wait");
   fail_unless_equals_int(mpp_mock_enc_queue_depth(), max_pending);
 
   alarm(10);
-  FlushStart flush = {.harness = h, .result = FALSE};
-  GThread *flush_thread =
-      g_thread_new("flush-start", send_flush_start, &flush);
+  FlushRequest flush = {.harness = h, .result = FALSE};
+  GThread *flush_thread = g_thread_new("pending-full-flush", flush_func, &flush);
   gboolean flush_started = wait_for_atomic(&flush.started, G_USEC_PER_SEC);
   gint64 wake_started = g_get_monotonic_time();
   gboolean push_woke =
@@ -615,7 +638,7 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
   fail_unless(push_woke,
               "pending-full frame missed the flush wake deadline");
   fail_unless(flush_finished,
-              "flush-start did not complete before the outer deadline");
+              "flush did not complete before the outer deadline");
   fail_unless_equals_int(push.result, GST_FLOW_FLUSHING);
   fail_unless(flush.result);
   g_print("pending-full flush wake: latency=%" G_GINT64_FORMAT
@@ -623,6 +646,15 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
           wake_elapsed, mpp_mock_enc_queued_packets());
 
   gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_flush_wakes_pending_full_frame) {
+  check_pending_full_flush(flush_encoder);
+}
+GST_END_TEST
+
+GST_START_TEST(test_flush_events_wake_pending_full_frame) {
+  check_pending_full_flush(send_flush_events);
 }
 GST_END_TEST
 
@@ -2290,6 +2322,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc,
                  test_eos_backpressure_is_bounded_and_not_reported_as_success);
   tcase_add_test(tc, test_flush_wakes_pending_full_frame);
+  tcase_add_test(tc, test_flush_events_wake_pending_full_frame);
   tcase_add_test(tc, test_missing_oldest_frame_drops_normal_packet_safely);
   tcase_add_test(tc, test_missing_oldest_frame_drops_rc_packet_safely);
   suite_add_tcase(s, tc);
