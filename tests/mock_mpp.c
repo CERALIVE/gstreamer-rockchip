@@ -63,6 +63,7 @@ static atomic_uint enc_ref_cfg_calls;
 static atomic_uint enc_ref_cfg_resets;
 typedef struct MockPacket {
   MppFrame input_frame;
+  int omit_input_frame;
   MppBuffer buffer;
   size_t length;
   atomic_int dequeued;
@@ -126,6 +127,7 @@ typedef struct {
 #define ENC_PLAN_DEFAULT_LENGTH 1
 static size_t enc_plan_length[ENC_PLAN_CAPACITY];
 static int enc_plan_length_armed[ENC_PLAN_CAPACITY];
+static int enc_plan_omit_input[ENC_PLAN_CAPACITY];
 /* Tri-state: unarmed (no KEY_OUTPUT_INTRA at all), present and zero, or
  * present and set. The pinned MPP writes the key on every output packet
  * (mpp/codec/mpp_enc_impl.cpp:2481), so the unarmed state is defensive
@@ -786,6 +788,10 @@ static MPP_RET encode_put(MppCtx c, MppFrame f) {
   memset(packet, 0, sizeof(*packet));
 
   packet->input_frame = f;
+  packet->omit_input_frame =
+      tail < ENC_PLAN_CAPACITY && enc_plan_omit_input[tail];
+  if (packet->omit_input_frame)
+    packet->pts = mpp_frame_get_pts(f);
   packet->buffer = (MppBuffer)buffer;
   packet->length = forced_idr ? payload_length
                    : (tail < ENC_PLAN_CAPACITY && enc_plan_length_armed[tail])
@@ -1262,8 +1268,9 @@ MPP_RET mpp_meta_get_s32(MppMeta meta, MppMetaKey key, RK_S32 *val) {
   return MPP_OK;
 }
 MPP_RET mpp_meta_get_frame(MppMeta meta, MppMetaKey key, MppFrame *frame) {
-  (void)key;
   if (!meta || !frame)
+    return MPP_NOK;
+  if (key == KEY_INPUT_FRAME && ((MockPacket *)meta)->omit_input_frame)
     return MPP_NOK;
   *frame = ((MockPacket *)meta)->input_frame;
   return MPP_OK;
@@ -1580,6 +1587,12 @@ void mpp_mock_enc_set_empty_polls_between_packets(unsigned count) {
 }
 unsigned mpp_mock_enc_gap_empty_polls(void) {
   return atomic_load(&enc_gap_empty_polls);
+}
+/* The pinned MPP copies the input's PTS to its packet before encoding, but
+ * attaches KEY_INPUT_FRAME only after a successful encode. */
+void mpp_mock_enc_omit_input_frame(unsigned ordinal) {
+  if (ordinal < ENC_PLAN_CAPACITY)
+    enc_plan_omit_input[ordinal] = 1;
 }
 /* An MPP rate-controller drop is a zero-length packet that still carries its
  * MppBuffer, so the backing buffer is deliberately left intact here. */
@@ -1974,6 +1987,7 @@ void mpp_mock_reset(void) {
   atomic_store(&buffer_unmappable_handed_out, 0);
   memset(enc_plan_length, 0, sizeof(enc_plan_length));
   memset(enc_plan_length_armed, 0, sizeof(enc_plan_length_armed));
+  memset(enc_plan_omit_input, 0, sizeof(enc_plan_omit_input));
   memset(enc_plan_intra, 0, sizeof(enc_plan_intra));
   memset(enc_plan_intra_armed, 0, sizeof(enc_plan_intra_armed));
   mpp_mock_dec_disarm();

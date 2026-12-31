@@ -12,6 +12,7 @@ typedef struct {
 
 void mpp_mock_fail_next_create(void);
 void mpp_mock_enc_cfg_reject_key(const char *key);
+void mpp_mock_enc_omit_input_frame(unsigned ordinal);
 int mpp_mock_enc_picture(unsigned index, MockEncPicture *picture);
 unsigned mpp_mock_enc_rejected_writes(const char *key);
 unsigned mpp_mock_enc_duplicate_dequeues(void);

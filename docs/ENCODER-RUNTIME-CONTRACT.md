@@ -284,6 +284,13 @@ element lifetime.
 
 In H.264 and H.265 mock tests, an empty packet triggered one restart and a key picture unless rate control allowed drops.
 
+MPP owns each accepted input until it returns the packet for that picture. The
+pinned MPP returns a failed picture without `KEY_INPUT_FRAME`, but it copies the
+input's PTS to the packet first. The encoder therefore sets that PTS to the frame
+handle and releases an input only when its packet returns, once, including packets
+drained during a restart or stop. Output timestamps come from the GStreamer frame,
+not from this PTS.
+
 ### Hardware-error propagation gap [PARTIAL, historical baseline]
 
 **The bounded restart exists, but real hardware task failures cannot trigger it

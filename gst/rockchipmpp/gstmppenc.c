@@ -1424,6 +1424,34 @@ failed:
   return FALSE;
 }
 
+/* MPP owns an accepted input until it returns the packet for that picture.
+ * A failed encode omits KEY_INPUT_FRAME, so use the PTS set at submission. */
+static void
+gst_mpp_enc_release_input (GstMppEnc * self, MppPacket packet)
+{
+  MppFrame frame = NULL;
+  GList *link;
+
+  if (mpp_meta_get_frame (mpp_packet_get_meta (packet), KEY_INPUT_FRAME,
+          &frame))
+    frame = (MppFrame) (gintptr) mpp_packet_get_pts (packet);
+
+  link = g_list_find (self->submitted, frame);
+  if (link) {
+    self->submitted = g_list_delete_link (self->submitted, link);
+    mpp_frame_deinit (&frame);
+  }
+}
+
+/* MPP frees the inputs it still holds, so only forget them here. */
+static void
+gst_mpp_enc_destroy_context (GstMppEnc * self)
+{
+  mpp_destroy (self->mpp_ctx);
+  g_list_free (self->submitted);
+  self->submitted = NULL;
+}
+
 static gboolean
 gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
     MPP_RET error)
@@ -1460,17 +1488,12 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
       g_usleep (1000);
       continue;
     }
-    {
-      MppFrame input_frame;
-      MppMeta meta = mpp_packet_get_meta (packet);
-      if (!mpp_meta_get_frame (meta, KEY_INPUT_FRAME, &input_frame))
-        mpp_frame_deinit (&input_frame);
-    }
+    gst_mpp_enc_release_input (self, packet);
     mpp_packet_deinit (&packet);
   }
   gst_mpp_enc_discard_submitted_frames (encoder);
 
-  mpp_destroy (self->mpp_ctx);
+  gst_mpp_enc_destroy_context (self);
   self->mpp_ctx = NULL;
   self->mpi = NULL;
   if (mpp_create (&self->mpp_ctx, &self->mpi) ||
@@ -1792,7 +1815,7 @@ gst_mpp_enc_stop (GstVideoEncoder * encoder)
   mpp_frame_set_buffer (self->mpp_frame, NULL);
   mpp_frame_deinit (&self->mpp_frame);
   if (self->mpp_ctx)
-    mpp_destroy (self->mpp_ctx);
+    gst_mpp_enc_destroy_context (self);
 
   gst_object_unref (self->allocator);
 
@@ -2524,6 +2547,8 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   mem = gst_buffer_peek_memory (frame->output_buffer, 0);
   mbuf = gst_mpp_mpp_buffer_from_gst_memory (mem);
   mpp_frame_set_buffer (mframe, mbuf);
+  /* MPP copies this to the packet. Output times come from the codec frame. */
+  mpp_frame_set_pts (mframe, (gintptr) mframe);
 
   /* Properties may change again before this picture comes back. */
   gst_video_codec_frame_set_user_data (frame,
@@ -2537,6 +2562,7 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
     return FALSE;
   }
 
+  self->submitted = g_list_prepend (self->submitted, mframe);
   GST_DEBUG_OBJECT (self, "encoding frame %d", frame_number);
   self->last_progress = g_get_monotonic_time ();
   self->frames = g_list_delete_link (self->frames, self->frames);
@@ -2550,7 +2576,6 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   GstVideoCodecFrame *frame;
   GstBuffer *buffer;
   GstMemory *mem;
-  MppFrame mframe;
   MppPacket mpkt;
   MppMeta meta;
   MppBuffer mbuf;
@@ -2573,10 +2598,8 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   if (!mpkt)
     return FALSE;
 
-  /* Deinit input frame */
+  gst_mpp_enc_release_input (self, mpkt);
   meta = mpp_packet_get_meta (mpkt);
-  if (!mpp_meta_get_frame (meta, KEY_INPUT_FRAME, &mframe))
-    mpp_frame_deinit (&mframe);
 
   /* MPP reports whether it coded this output as an intra/IDR picture here. */
   if (mpp_meta_get_s32 (meta, KEY_OUTPUT_INTRA, &output_intra))

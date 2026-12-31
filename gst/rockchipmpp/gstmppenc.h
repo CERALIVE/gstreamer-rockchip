@@ -67,6 +67,8 @@ struct _GstMppEnc
 
   /* frame system numbers that are ready for sending to MPP */
   GList *frames;
+  /* input MppFrames that MPP accepted and has not returned */
+  GList *submitted;
 
   /* Max number of pending frames */
   guint32 max_pending;

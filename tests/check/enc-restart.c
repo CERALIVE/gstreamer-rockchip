@@ -605,10 +605,12 @@ GST_START_TEST(test_rejected_reference_restore) { failed_restart(FALSE, TRUE); }
 extern unsigned mpp_mock_enc_queued_packets(void);
 extern void mpp_mock_enc_set_packet_length(unsigned ordinal, size_t length);
 extern void mpp_mock_enc_release_packets(unsigned count);
+extern unsigned mpp_mock_dec_frame_deinits(void);
 
 static void check_empty_packet(const char *factory, const char *policy, int value) {
   gboolean may_drop = value != 0;
   mpp_mock_reset();
+  unsigned before = mpp_mock_dec_frame_deinits();
   mpp_mock_enc_set_packet_length(1, 0);
   GstHarness *h = enc_test_harness(factory,
       "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
@@ -622,6 +624,8 @@ static void check_empty_packet(const char *factory, const char *policy, int valu
   mpp_mock_enc_arm_reset_drain();
   fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_OK);
   fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 2));
+  /* The held packet still belongs to MPP. */
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, 1);
   /* A new request cannot change why the submitted picture came back empty. */
   g_object_set(h->element, policy, !value, NULL);
   GstMppEnc *enc = (GstMppEnc *)h->element;
@@ -645,7 +649,54 @@ static void check_empty_packet(const char *factory, const char *policy, int valu
                          may_drop);
   gst_buffer_unref(out);
   gst_harness_teardown(h);
+  /* Three inputs plus the encoder's format template, each released once. */
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, 4);
 }
+
+GST_START_TEST(test_failed_packet_without_input_metadata) {
+  const char *codecs[] = {"mpph264enc", "mpph265enc"};
+  mpp_mock_reset();
+  mpp_mock_enc_set_packet_length(1, 0);
+  mpp_mock_enc_omit_input_frame(1);
+  /* A setup failure can return the stream header alone, also unattached. */
+  mpp_mock_enc_omit_input_frame(2);
+  unsigned before = mpp_mock_dec_frame_deinits();
+  GstHarness *h = enc_test_harness(codecs[__i__],
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  for (unsigned i = 0; i < 3; i++) {
+    fail_unless_equals_int(enc_test_push(h, i, 30), GST_FLOW_OK);
+    fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, i + 1));
+    fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, i + 1);
+  }
+  guint64 restarts;
+  g_object_get(h->element, "encoder-restarts", &restarts, NULL);
+  fail_unless_equals_uint64(restarts, 1);
+  gst_harness_teardown(h);
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, 4);
+}
+GST_END_TEST
+
+GST_START_TEST(test_failed_packet_returned_during_restart) {
+  mpp_mock_reset();
+  mpp_mock_enc_set_packet_length(0, 0);
+  mpp_mock_enc_omit_input_frame(0);
+  mpp_mock_enc_arm_reset_drain();
+  unsigned before = mpp_mock_dec_frame_deinits();
+  /* JPEG keeps submitting while an earlier picture is late. */
+  GstHarness *h = enc_test_harness("mppjpegenc",
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 2));
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits(), before);
+  /* The poll error starts recovery; reset returns both held packets. */
+  mpp_mock_enc_fail_get(1, MPP_ERR_STREAM);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 2));
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, 2);
+  gst_harness_teardown(h);
+  fail_unless_equals_int(mpp_mock_dec_frame_deinits() - before, 3);
+}
+GST_END_TEST
 
 GST_START_TEST(test_empty_packet_restarts_with_key_picture) {
   check_empty_packet("mpph264enc", "drop-mode", 0);
@@ -771,6 +822,8 @@ static Suite *enc_restart_suite(void) {
                  test_get_packet_error_restarts_but_timeout_does_not);
   tcase_add_test(test_case, test_restart_restores_settings);
   tcase_add_test(test_case, test_empty_packet_restarts_with_key_picture);
+  tcase_add_loop_test(test_case, test_failed_packet_without_input_metadata, 0, 2);
+  tcase_add_test(test_case, test_failed_packet_returned_during_restart);
   tcase_add_test(test_case, test_rate_control_drop_keeps_context);
   tcase_add_test(test_case, test_failed_send_restart);
   tcase_add_test(test_case, test_failed_poll_restart);
