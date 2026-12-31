@@ -221,8 +221,30 @@ The following are compatibility contracts, not cleanup opportunities:
   are distinct. The Rock BRIO-primary/Osmo-secondary startup repair, host RED/GREEN
   and same-run output controls are recorded in
   [`docs/notes/compositor-primary-startup.md`](../notes/compositor-primary-startup.md).
-  Permanent primary absence still yields no output; secondary-only fallback is
-  not implemented by this rule.
+  Permanent primary absence still yields no output unless `inset-alone` is on.
+
+  **`inset-alone` [EXISTS, hardware NOT-RUN].** Element property, boolean,
+  default `false`, which keeps the behavior above in every case. An engine finds
+  out about it with a property lookup, not a version number. When it is `true`:
+
+  | `sink_0` | `sink_1` | Output |
+  |---|---|---|
+  | has a picture, `alpha` above 0 | anything | the layout, as without the switch |
+  | no pad, no picture, or `alpha` 0 | has a picture, `alpha` above 0 | `sink_1` alone over the whole output |
+  | no pad, no picture, or `alpha` 0 | no picture, or `alpha` 0 | no picture for this interval, no error |
+
+  An empty GAP buffer is no picture. `sink_1` alone is never drawn before
+  `sink_0` was drawn once since the element started, or while `sink_0` is at end
+  of stream, which means Stop. It is one BGRA to NV12 copy in a new buffer,
+  opaque, without the layout or an overlay buffer. It stretches, so upstream
+  must deliver pictures with the shape of the output. A refused copy is an
+  element error and counts in `conversion-dropped-frames`.
+
+  To take a lost camera out, release `sink_0`. A pad that is only unlinked or
+  silent keeps its last picture in the layout. To bring a camera back, set
+  `alpha` to 0 before linking, then write 1. Output caps do not change while
+  `sink_0` is missing or has no caps; new caps on `sink_0` are followed at once,
+  hidden or not.
 
   **Output color selection [EXISTS].** `find_best_format` selects `sink_0`'s
   NV12 video info before the parent constructs preferred caps. The generic base
