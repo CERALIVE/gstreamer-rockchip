@@ -112,7 +112,8 @@ the distinction could be misread.
    watchdog expired and the container required SIGKILL. GREEN at the fix:
    `non-draining reset woke blocked JPEG input poll within one second`, no EOS task was enqueued
    after cancellation, and the suite ended `mpp-decoder-seam: OK`. The draining path polls in
-   10 ms slices with a 100 ms no-progress bound; the non-draining path skips EOS entirely.
+   10 ms slices and now shares the two-second output stall limit with the rest of the drain.
+   A stall reports one decoder error. The non-draining path skips EOS entirely.
    Mutation check: removing the reset-generation cancellation check reproduced the same watchdog
    hang after reset woke the first poll, because the mutant re-entered the drain and waited for an
    EOS completion that cancellation must not enqueue.

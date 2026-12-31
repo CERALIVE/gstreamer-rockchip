@@ -32,7 +32,6 @@
 #define GST_MPP_JPEG_DEC(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), \
     GST_TYPE_MPP_JPEG_DEC, GstMppJpegDec))
 
-#define MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US (100 * 1000)
 #define MPP_JPEG_DEC_DRAIN_POLL_MS 10
 /* The driver itself gives up on a stuck picture after about 500 ms. */
 #define MPP_JPEG_DEC_STOP_NO_PROGRESS_US G_USEC_PER_SEC
@@ -575,7 +574,6 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   MppTask mtask = NULL;
   MPP_RET ret;
   gint reset_generation = mppdec->drain_generation;
-  gint64 deadline;
 
   if (!drain)
     return FALSE;
@@ -585,13 +583,13 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   if (reset_generation != g_atomic_int_get (&mppdec->reset_generation) ||
       gst_mpp_dec_sink_flushing (decoder))
     goto cancelled;
-  /* Start the shared no-progress clock before the shorter input wait. */
+  /* The last picture may still own the input slot needed for EOS. */
   gst_mpp_dec_drain_stalled (mppdec);
-  deadline = g_get_monotonic_time () + MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US;
   do {
     ret = mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_INPUT,
         MPP_JPEG_DEC_DRAIN_POLL_MS);
-    if (g_atomic_int_get (&mppdec->reset_generation) != reset_generation) {
+    if (g_atomic_int_get (&mppdec->reset_generation) != reset_generation ||
+        gst_mpp_dec_sink_flushing (decoder)) {
       GST_DEBUG_OBJECT (self, "JPEG drain cancelled by reset");
       goto cancelled;
     }
@@ -599,11 +597,12 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
       break;
     if (!gst_mpp_jpeg_dec_is_poll_timeout (ret, MPP_JPEG_DEC_DRAIN_POLL_MS))
       goto error;
-  } while (g_get_monotonic_time () < deadline);
+  } while (!gst_mpp_dec_drain_stalled (mppdec));
 
   if (ret != MPP_OK) {
-    GST_WARNING_OBJECT (self, "timed out waiting for JPEG input capacity");
-    goto error;
+    *shutdown_result = gst_mpp_dec_drain_failed (decoder,
+        "timed out waiting for JPEG input capacity");
+    return FALSE;
   }
 
   ret = mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_INPUT, &mtask);
