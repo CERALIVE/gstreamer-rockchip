@@ -50,6 +50,7 @@ rgacompositor_check = executable('rgacompositor-check',
   link_args : '-Wl,--wrap=g_mutex_unlock',
   include_directories : [configinc, rockchiprga_inc],
   dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep,
+                  dependency('gstreamer-controller-1.0', version : gst_req),
                   rga_dep])
 
 test('rockchiprga rgacompositor layouts and DMA-BUF aggregation',

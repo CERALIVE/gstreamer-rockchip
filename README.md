@@ -328,10 +328,12 @@ for exact bytes, frame counts, regression tests and scope limits.
 Set `inset-alone=true` on `rgacompositor` to keep the picture going when the
 main camera is lost. Release `sink_0`, or set its `alpha` to 0, and the next
 picture shows `sink_1` over the whole output. The pair is back with the first
-picture after `sink_0` is visible again. The layout, the time steps and the
-output format stay as they are. Give `sink_1` pictures with the shape of the
-output: this copy stretches them to fill it and adds no bars. The switch is off
-by default. It is checked with a fake RGA only, not yet on a device. See the
+picture after `sink_0` is visible again. The time steps stay the same. The
+output format stays too, until a camera with another format is drawn as
+`sink_0`. A pad with `alpha` 0 is never drawn while the switch is on. Give
+`sink_1` pictures with the shape of the output: this copy stretches them to
+fill it and adds no bars. The switch is off by default. It is checked with a
+fake RGA only, not yet on a device. See the
 [rules](docs/agents/frozen-contracts.md) for when nothing is drawn.
 
 ## Upstream lineage and credits
