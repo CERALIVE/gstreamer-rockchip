@@ -269,9 +269,10 @@ gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
   if (generation == g_atomic_int_get (&self->reset_generation) &&
       !gst_mpp_dec_sink_flushing (decoder) &&
       (!g_atomic_int_get (&self->flushing) || self->draining)) {
+    if (self->task_ret == GST_FLOW_OK && !self->drain_error_posted)
+      GST_ELEMENT_ERROR (self, STREAM, DECODE,
+          ("Failed to get decoder output"), ("MPP result %d", ret));
     self->task_ret = GST_FLOW_ERROR;
-    GST_ELEMENT_ERROR (self, STREAM, DECODE,
-        ("Failed to get decoder output"), ("MPP result %d", ret));
     gst_pad_pause_task (decoder->srcpad);
   }
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
@@ -299,6 +300,29 @@ gst_mpp_dec_drain_stalled (GstMppDec * self)
       &self->drain_since);
 }
 
+/* Tells the application that the drain failed. Call it before MPP reset, which
+ * may never return on a stuck decoder. After a flush, or once the output task
+ * has ended by itself, there is no decoder failure to report. */
+GstFlowReturn
+gst_mpp_dec_drain_failed (GstVideoDecoder * decoder, const gchar * reason)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+  GstFlowReturn result = GST_FLOW_OK;
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  if (self->drain_generation != g_atomic_int_get (&self->reset_generation) ||
+      gst_mpp_dec_sink_flushing (decoder)) {
+    result = GST_FLOW_FLUSHING;
+  } else if (self->task_ret == GST_FLOW_OK) {
+    self->drain_error_posted = TRUE;
+    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+        ("Decoder could not finish its remaining pictures"), ("%s", reason));
+    result = GST_FLOW_ERROR;
+  }
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  return result;
+}
+
 static GstFlowReturn
 gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 {
@@ -321,6 +345,8 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
   if (klass->shutdown && klass->shutdown (decoder, drain, &shutdown_result)) {
     /* Flush may remove the marker without ever signalling this task. */
     GstTask *task = decoder->srcpad->task;
+    gboolean stalled = FALSE;
+
     if (task) {
       GST_OBJECT_LOCK (task);
       while (GST_TASK_STATE (task) == GST_TASK_STARTED) {
@@ -329,16 +355,18 @@ gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
           shutdown_result = GST_FLOW_FLUSHING;
           break;
         }
-        if (gst_mpp_dec_drain_stalled (self)) {
-          GST_WARNING_OBJECT (self, "decoder drain stalled for two seconds");
-          shutdown_result = GST_FLOW_ERROR;
+        stalled = gst_mpp_dec_drain_stalled (self);
+        if (stalled)
           break;
-        }
         g_cond_wait_until (GST_TASK_GET_COND (task), GST_OBJECT_GET_LOCK (task),
             g_get_monotonic_time () + 10000);
       }
       GST_OBJECT_UNLOCK (task);
     }
+    /* The output task takes the task lock inside the stream lock. */
+    if (stalled)
+      shutdown_result = gst_mpp_dec_drain_failed (decoder,
+          "no output for two seconds");
   }
 
   gst_pad_stop_task (decoder->srcpad);
@@ -413,6 +441,7 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
   if (drain)
     self->mpi->reset (self->mpp_ctx);
   self->task_ret = GST_FLOW_OK;
+  self->drain_error_posted = FALSE;
   self->decoded_frames = 0;
 
   ready_result = gst_mpp_dec_flush_ready_frames (decoder,
@@ -1840,8 +1869,15 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt,
         if (generation != g_atomic_int_get (&self->reset_generation))
           return GST_FLOW_FLUSHING;
         if (gst_mpp_dec_stalled (self, &previous, &since)) {
-          GST_ELEMENT_ERROR (self, STREAM, DECODE,
-              ("Decoder refused input for two seconds"), (NULL));
+          /* The source now ends the stream. Its drain must not report the
+           * same stuck decoder again. */
+          GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+          if (self->task_ret == GST_FLOW_OK) {
+            self->task_ret = GST_FLOW_ERROR;
+            GST_ELEMENT_ERROR (self, STREAM, DECODE,
+                ("Decoder refused input for two seconds"), (NULL));
+          }
+          GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
           return GST_FLOW_ERROR;
         }
         g_usleep (1000);

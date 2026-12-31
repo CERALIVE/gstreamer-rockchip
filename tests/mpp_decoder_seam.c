@@ -471,6 +471,45 @@ stop_decoder (GstHarness * h)
   reclaim_mock_packets ();
 }
 
+static GstBus *
+watch_errors (GstHarness * h)
+{
+  GstBus *bus = gst_bus_new ();
+
+  gst_element_set_bus (h->element, bus);
+  return bus;
+}
+
+/* Counts the errors posted since the last call. All must be decode errors. */
+static guint
+take_errors (GstBus * bus)
+{
+  GstMessage *message;
+  guint count = 0;
+
+  while ((message = gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR))) {
+    GError *error = NULL;
+    gchar *detail = NULL;
+
+    gst_message_parse_error (message, &error, &detail);
+    g_print ("bus error: %s (%s)\n", error->message, detail);
+    g_assert_error (error, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE);
+    g_error_free (error);
+    g_free (detail);
+    gst_message_unref (message);
+    count++;
+  }
+  return count;
+}
+
+static void
+stop_watched_decoder (GstHarness * h, GstBus * bus)
+{
+  gst_element_set_bus (h->element, NULL);
+  gst_object_unref (bus);
+  stop_decoder (h);
+}
+
 static gboolean
 negotiated_caps_have_dmabuf (gboolean dma_feature)
 {
@@ -2063,6 +2102,7 @@ static void
 check_push_pause (gboolean drain)
 {
   GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
   DecoderFinishCall call = { .h = h };
   gint blocked = FALSE;
   GThread *thread;
@@ -2104,7 +2144,8 @@ check_push_pause (gboolean drain)
     gst_buffer_unref (out);
   }
   g_assert_null (gst_harness_try_pull (h));
-  stop_decoder (h);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  stop_watched_decoder (h, bus);
 }
 
 static gpointer
@@ -2259,6 +2300,7 @@ check_flush_at_shutdown_handoff (void)
 static void
 check_drain_wait (GstHarness * h, gboolean cancel)
 {
+  GstBus *bus = watch_errors (h);
   DecoderFinishCall call = { .h = h };
   GThread *thread;
   gint64 start;
@@ -2283,7 +2325,8 @@ check_drain_wait (GstHarness * h, gboolean cancel)
     g_assert_cmpint (g_get_monotonic_time () - start, >=, 2 * G_USEC_PER_SEC);
   g_assert_cmpint (gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (h->element)),
       ==, GST_TASK_STOPPED);
-  stop_decoder (h);
+  g_assert_cmpuint (take_errors (bus), ==, cancel ? 0 : 1);
+  stop_watched_decoder (h, bus);
 }
 
 static void
@@ -2920,6 +2963,7 @@ static void
 check_slow_format_drain (void)
 {
   GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
   DecoderFinishCall call = { .h = h };
   GThread *thread;
   GstBuffer *out;
@@ -2940,7 +2984,8 @@ check_slow_format_drain (void)
   g_assert_cmpuint (output_identity (out), ==, 1);
   gst_buffer_unref (out);
   g_assert_null (gst_harness_try_pull (h));
-  stop_decoder (h);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  stop_watched_decoder (h, bus);
 }
 
 static void
@@ -2970,6 +3015,193 @@ check_failed_format_drain (gboolean jpeg)
   gst_caps_unref (original);
   gst_caps_unref (replacement);
   stop_decoder (h);
+}
+
+/* The reset of a stuck MPP may never return, so the application has to hear
+ * about the failure before it. */
+static void
+check_stuck_drain_reports_before_reset (void)
+{
+  static const struct
+  {
+    const gchar *name;
+    GThreadFunc drain;
+    MPP_RET eos_result;
+    GstFlowReturn result;
+    gboolean jpeg;
+  } cases[] = {
+    {"EOS, no output", finish_decoder_thread, MPP_OK, GST_FLOW_ERROR, FALSE},
+    {"size change, no output", change_format_thread, MPP_OK,
+        GST_FLOW_NOT_NEGOTIATED, FALSE},
+    {"EOS, input full", finish_decoder_thread, MPP_ERR_BUFFER_FULL,
+        GST_FLOW_ERROR, FALSE},
+    {"size change, input full", change_format_thread, MPP_ERR_BUFFER_FULL,
+        GST_FLOW_NOT_NEGOTIATED, FALSE},
+    {"EOS, packet rejected", finish_decoder_thread, MPP_NOK, GST_FLOW_ERROR,
+        FALSE},
+    {"JPEG EOS, no output", finish_decoder_thread, MPP_OK, GST_FLOW_ERROR, TRUE},
+  };
+  guint i, failures = 0;
+
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    GstHarness *h = cases[i].jpeg ?
+        start_element_with_caps ("mppjpegdec", JPEG_CAPS) :
+        start_decoder (FALSE);
+    GstBus *bus = watch_errors (h);
+    DecoderFinishCall call = { .h = h };
+    GThread *thread;
+    guint before, after;
+    gint64 until;
+
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (1));
+    mpp_mock_dec_swallow_eos (TRUE);
+    mpp_mock_dec_set_put_result (0, cases[i].eos_result);
+    mpp_mock_dec_pause_next_reset ();
+    thread = g_thread_new ("stuck-drain", cases[i].drain, &call);
+    until = g_get_monotonic_time () + 4 * G_USEC_PER_SEC;
+    while (!mpp_mock_dec_reset_paused () && g_get_monotonic_time () < until)
+      g_usleep (1000);
+    g_assert_true (mpp_mock_dec_reset_paused ());
+    before = take_errors (bus);
+    if (cases[i].eos_result != MPP_OK) {
+      /* The output thread is still polling the same broken decoder. */
+      mpp_mock_dec_set_next_output_result (MPP_ERR_INIT);
+      wait_for_decoder_pause (h);
+    }
+    g_assert_false (g_atomic_int_get (&call.done));
+    after = take_errors (bus);
+    mpp_mock_dec_resume_reset ();
+    g_assert_true (completed (&call, G_USEC_PER_SEC));
+    g_thread_join (thread);
+    after += take_errors (bus);
+    g_print ("%s: %s, %u error(s) at reset, %u later\n", cases[i].name,
+        gst_flow_get_name (call.result), before, after);
+    if (before != 1 || after || call.result != cases[i].result)
+      failures++;
+    if (!cases[i].jpeg) {
+      /* The next run reports its own failure. */
+      mpp_mock_dec_set_put_result (0, MPP_OK);
+      g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==,
+          GST_FLOW_OK);
+      mpp_mock_dec_set_next_output_result (MPP_ERR_INIT);
+      wait_for_decoder_pause (h);
+      g_assert_cmpuint (take_errors (bus), ==, 1);
+    }
+    stop_watched_decoder (h, bus);
+  }
+  g_assert_cmpuint (failures, ==, 0);
+}
+
+/* A source ends the stream after an error, which drains the stuck decoder. */
+static void
+check_refused_input_reports_once (gboolean output_fails)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_ERROR);
+  g_assert_cmpuint (take_errors (bus), ==, 1);
+  if (output_fails) {
+    mpp_mock_dec_set_next_output_result (MPP_ERR_INIT);
+    wait_for_decoder_pause (h);
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_ERROR);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  stop_watched_decoder (h, bus);
+}
+
+/* Nobody empties the decoder once the peer has refused a picture, so EOS no
+ * longer fits. The decoder is not the one that failed. */
+static void
+check_refused_picture_during_drain (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+  guint i;
+
+  gst_pad_set_chain_function (h->sinkpad, refuse_picture);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  mpp_mock_dec_set_output_paused (TRUE);
+  for (i = 0; i < 2; i++) {
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, i + 1);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+  }
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  thread = g_thread_new ("refused-picture", finish_decoder_thread, &call);
+  wait_for_put (2);
+  mpp_mock_dec_set_output_paused (FALSE);
+  wait_for_decoder_pause (h);
+  g_assert_true (completed (&call, 4 * G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, GST_FLOW_ERROR);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  stop_watched_decoder (h, bus);
+}
+
+static GstPad *flush_on_put;
+
+static MPP_RET
+flush_during_put (MppCtx ctx, MppPacket packet)
+{
+  if (!flush_on_put)
+    return original_api->decode_put_packet (ctx, packet);
+  g_assert_true (gst_pad_send_event (flush_on_put, gst_event_new_flush_start ()));
+  return MPP_NOK;
+}
+
+static void
+check_flush_during_refused_drain (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
+  GstFlowReturn result;
+
+  original_api = dec->mpi;
+  observed.decode_put_packet = flush_during_put;
+  dec->mpi = &observed;
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  flush_on_put = GST_VIDEO_DECODER_SINK_PAD (h->element);
+  result = finish_decoder (h);
+  flush_on_put = NULL;
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  g_assert_cmpint (result, ==, GST_FLOW_FLUSHING);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  stop_watched_decoder (h, bus);
+}
+
+static void
+check_camera_pause_and_slow_drain (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
+  DecoderFinishCall call = { .h = h };
+  GThread *thread;
+
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  /* The decoder's deadline uses the system clock, so the silence is real. */
+  g_usleep (2500 * 1000);
+  mpp_mock_dec_set_output_paused (TRUE);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (1)), ==, GST_FLOW_OK);
+  thread = g_thread_new ("slow-drain", finish_decoder_thread, &call);
+  g_assert_false (completed (&call, 1500 * 1000));
+  g_assert_cmpuint (mpp_mock_dec_accepted_eos (), ==, 1);
+  mpp_mock_dec_set_output_paused (FALSE);
+  g_assert_true (completed (&call, G_USEC_PER_SEC));
+  g_thread_join (thread);
+  g_assert_cmpint (call.result, ==, GST_FLOW_OK);
+  g_assert_cmpuint (mpp_mock_dec_accounted_outputs (), ==, 2);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  stop_watched_decoder (h, bus);
 }
 
 static void
@@ -3333,6 +3565,16 @@ main (int argc, char **argv)
     check_jpeg_handoff ();
     check_jpeg_blocked_push (FALSE);
     check_jpeg_blocked_push (TRUE);
+    goto done;
+  }
+
+  if (argc == 2 && !strcmp (argv[1], "stuck")) {
+    check_stuck_drain_reports_before_reset ();
+    check_flush_during_refused_drain ();
+    check_refused_input_reports_once (FALSE);
+    check_refused_input_reports_once (TRUE);
+    check_refused_picture_during_drain ();
+    check_camera_pause_and_slow_drain ();
     goto done;
   }
 

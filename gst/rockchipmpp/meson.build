@@ -208,6 +208,18 @@ foreach policy : ['auto-native', 'auto-nv12-10', 'auto-nv16-10', 'auto-both']
     is_parallel : false)
 endforeach
 
+test('rockchipmpp decoder stuck drain', decoder_seam,
+  args : ['stuck'],
+  depends : [rockchipmpp, mock_mpp],
+  env : [
+    'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+    'MPP_MOCK_LOG=' + meson.project_build_root() / 'mpp-mock-stuck.log',
+    'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+  ],
+  workdir : meson.project_build_root(),
+  timeout : 60,
+  is_parallel : false)
+
 test('rockchipmpp decoder video policy', decoder_seam,
   args : ['video-policy'],
   depends : [rockchipmpp, mock_mpp],

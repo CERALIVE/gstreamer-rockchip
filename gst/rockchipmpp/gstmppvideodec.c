@@ -296,6 +296,7 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   MppPacket mpkt;
   MPP_RET ret;
   gint generation = mppdec->drain_generation;
+  const gchar *reason = "end of stream packet refused for two seconds";
 
   /* It's safe to stop decoding immediately */
   if (!drain)
@@ -318,16 +319,14 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 
     if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT) {
       GST_ERROR_OBJECT (decoder, "failed to send EOS packet: %d", ret);
-      goto error;
+      reason = "end of stream packet rejected";
+      break;
     }
 
     g_usleep (1000);
   }
 
-  GST_ERROR_OBJECT (decoder, "timed out waiting for decoder input capacity");
-
-error:
-  *shutdown_result = GST_FLOW_ERROR;
+  *shutdown_result = gst_mpp_dec_drain_failed (decoder, reason);
   mppdec->mpi->reset (mppdec->mpp_ctx);
   mpp_packet_deinit (&mpkt);
   return FALSE;

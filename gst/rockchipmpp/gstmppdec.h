@@ -79,6 +79,9 @@ struct _GstMppDec
   gint drain_output_generation;
   gint64 drain_since;
 
+  /* A later output failure is the same stuck decoder. Under the stream lock. */
+  gboolean drain_error_posted;
+
   /* Odd while processing output, even while polling MPP. */
   gint output_generation;
 
@@ -134,6 +137,8 @@ GType gst_mpp_dec_get_type (void);
 #define GST_FLOW_TIMEOUT GST_FLOW_CUSTOM_ERROR_1
 
 gboolean gst_mpp_dec_drain_stalled (GstMppDec * self);
+GstFlowReturn gst_mpp_dec_drain_failed (GstVideoDecoder * decoder,
+    const gchar * reason);
 gboolean gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder);
 void gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
     MPP_RET ret);
