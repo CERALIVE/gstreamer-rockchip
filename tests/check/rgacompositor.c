@@ -3,6 +3,7 @@
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
+#include <gst/controller/controller.h>
 #include <gst/video/gstvideometa.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 
 static rga_buffer_t submitted_dst[3];
 static guint submitted_calls;
+static guint shown_insets;
 static guint overlay_allocations;
 static gboolean fail_overlay_allocation;
 static IM_STATUS config_status = IM_STATUS_SUCCESS;
@@ -57,6 +59,7 @@ wrapbuffer_fd_t (int fd, int width, int height, int wstride, int hstride,
   buffer.wstride = wstride;
   buffer.hstride = hstride;
   buffer.format = format;
+  buffer.global_alpha = 0xff;
   return buffer;
 }
 
@@ -98,6 +101,10 @@ improcess (rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat,
         pat_rect.height == dst_rect.height,
         "pat cannot scale: active pat %dx%d differs from dst %dx%d",
         pat_rect.width, pat_rect.height, dst_rect.width, dst_rect.height);
+    /* librga blends with the opacity of src and dst and ignores that of pat.
+     * So it shows an inset that asked for opacity 0. */
+    if (dst.global_alpha > 0)
+      shown_insets++;
   }
   if (submitted_calls < G_N_ELEMENTS (submitted_dst))
     submitted_dst[submitted_calls] = dst;
@@ -401,7 +408,8 @@ test_harness_clear (TestHarness * test)
 {
   if (test->secondary)
     gst_harness_teardown (test->secondary);
-  gst_harness_teardown (test->primary);
+  if (test->primary)
+    gst_harness_teardown (test->primary);
   gst_harness_teardown (test->output);
   gst_mpp_rga_backend_free (test->backend);
   gst_object_unref (test->allocator);
@@ -485,9 +493,10 @@ GST_START_TEST (test_pad_factory_and_property_contract)
   };
   const gchar *element_properties[] = {
     "layout", "conversion-fallback-frames", "conversion-dropped-frames",
-    "layout-rejections",
+    "layout-rejections", "inset-alone",
   };
   guint zorder = 0;
+  gboolean inset_alone = TRUE;
   guint i;
 
   fail_unless (template != NULL);
@@ -527,6 +536,8 @@ GST_START_TEST (test_pad_factory_and_property_contract)
   g_object_set (secondary, "zorder", 7, NULL);
   g_object_get (secondary, "zorder", &zorder, NULL);
   fail_unless_equals_int (zorder, 7);
+  g_object_get (compositor, "inset-alone", &inset_alone, NULL);
+  fail_if (inset_alone);
 
   layouts = g_type_class_ref (GST_TYPE_RGA_COMPOSITOR_LAYOUT);
   for (i = 0; i < G_N_ELEMENTS (layout_nicks); i++)
@@ -714,6 +725,7 @@ struct _LayoutEdit
   GstPad *inset;
   GThread *tester;
   GMutex *lock;
+  gint skip;
   void (*write) (LayoutEdit * edit);
 };
 
@@ -735,6 +747,25 @@ void __real_g_mutex_unlock (GMutex * mutex);
 void __wrap_g_mutex_unlock (GMutex * mutex)
     __attribute__ ((visibility ("default")));
 
+/* Without a lock the edit runs in the gap number skip. Only those count where
+ * another thread could write to the main place: the write takes its lock, the
+ * notification that follows takes the lock of the element. */
+static gboolean
+is_gap (LayoutEdit * edit)
+{
+  GMutex *needed[] = {
+    GST_OBJECT_GET_LOCK (edit->primary), GST_OBJECT_GET_LOCK (edit->element)
+  };
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (needed); i++) {
+    if (!g_mutex_trylock (needed[i]))
+      return FALSE;
+    __real_g_mutex_unlock (needed[i]);
+  }
+  return edit->skip-- == 0;
+}
+
 /* The linker sends every g_mutex_unlock() of this check here, including the
  * element's GST_OBJECT_UNLOCK(). A writer can get in wherever the reader drops
  * a lock, so the edit runs there in full. No marker in the reader is needed. */
@@ -744,7 +775,8 @@ __wrap_g_mutex_unlock (GMutex * mutex)
   LayoutEdit *edit = g_atomic_pointer_get (&live_edit);
 
   __real_g_mutex_unlock (mutex);
-  if (edit && edit->lock == mutex && edit->tester != g_thread_self () &&
+  if (edit && edit->tester != g_thread_self () &&
+      (edit->lock ? edit->lock == mutex : is_gap (edit)) &&
       g_atomic_pointer_compare_and_exchange (&live_edit, edit, NULL))
     edit->write (edit);
 }
@@ -797,6 +829,12 @@ leave_custom (LayoutEdit * edit)
   g_object_set (edit->element, "layout",
       GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT, NULL);
   g_object_set (edit->inset, "width", 1440, NULL);
+}
+
+static void
+hide_main (LayoutEdit * edit)
+{
+  g_object_set (edit->primary, "alpha", 0.0, NULL);
 }
 
 static GstPadProbeReturn
@@ -1275,6 +1313,1445 @@ GST_START_TEST (test_missing_secondary_passthroughs_primary_without_rga)
 }
 GST_END_TEST;
 
+/* A layout that runs with inset-alone on. Frame n starts at n/30 s. The test
+ * clock stands still, so a picture that only a deadline releases needs a
+ * crank. */
+typedef struct
+{
+  FakeRga fake;
+  TestHarness test;
+  GstElement *element;
+  GAsyncQueue *outputs;
+  GstBus *bus;
+  gint last_fd;
+  gint main_fd;
+  gint inset_fd;
+} Scene;
+
+static void
+scene_init_with_color (Scene * scene, const gchar * color)
+{
+  *scene = (Scene) { .fake = { .available = TRUE, .submit_im2d = TRUE },
+    .last_fd = -1 };
+  shown_insets = 0;
+  scene->test = test_harness_new_with_color (&scene->fake, TRUE, color);
+  scene->element = scene->test.output->element;
+  scene->outputs = g_async_queue_new_full ((GDestroyNotify) gst_buffer_unref);
+  scene->bus = gst_bus_new ();
+  gst_element_set_bus (scene->element, scene->bus);
+  gst_pad_add_probe (scene->test.output->sinkpad, GST_PAD_PROBE_TYPE_BUFFER,
+      capture_output, scene->outputs, NULL);
+  g_object_set (scene->element, "inset-alone", TRUE, NULL);
+}
+
+static void
+scene_init (Scene * scene)
+{
+  scene_init_with_color (scene, NULL);
+}
+
+static void
+scene_clear (Scene * scene)
+{
+  fail_unless (gst_bus_pop_filtered (scene->bus, GST_MESSAGE_ERROR) == NULL);
+  /* Queued messages hold the element. */
+  gst_bus_set_flushing (scene->bus, TRUE);
+  test_harness_clear (&scene->test);
+  fail_unless (g_async_queue_try_pop (scene->outputs) == NULL,
+      "a picture nobody expected");
+  g_async_queue_unref (scene->outputs);
+  gst_object_unref (scene->bus);
+}
+
+static void
+set_alpha (Scene * scene, const gchar * name, gdouble alpha)
+{
+  GstPad *pad = gst_element_get_static_pad (scene->element, name);
+
+  g_object_set (pad, "alpha", alpha, NULL);
+  gst_object_unref (pad);
+}
+
+/* Releases the place, then closes the camera. */
+static void
+release_input (GstHarness ** input)
+{
+  g_clear_pointer (input, gst_harness_teardown);
+}
+
+/* Takes the place, or the one already requested, and links a camera to it. */
+static GstHarness *
+attach_input (Scene * scene, const gchar * name, const gchar * caps,
+    gdouble alpha)
+{
+  GstHarness *input = gst_harness_new_with_element (scene->element, NULL, NULL);
+  GstPad *pad = gst_element_get_static_pad (scene->element, name);
+
+  if (!pad)
+    pad = gst_element_request_pad_simple (scene->element, name);
+  fail_unless (pad != NULL);
+  g_object_set (pad, "alpha", alpha, NULL);
+  gst_harness_add_element_sink_pad (input, pad);
+  gst_object_unref (pad);
+  gst_harness_set_src_caps_str (input, caps);
+  return input;
+}
+
+static void
+push_picture (GstHarness * input, GstBuffer * buffer, guint frame, guint rate)
+{
+  GstClockTime start = gst_util_uint64_scale (frame, GST_SECOND, rate);
+
+  GST_BUFFER_PTS (buffer) = start;
+  GST_BUFFER_DURATION (buffer) =
+      gst_util_uint64_scale (frame + 1, GST_SECOND, rate) - start;
+  fail_unless_equals_int (gst_harness_push (input, buffer), GST_FLOW_OK);
+}
+
+static gint
+picture_fd (GstBuffer * buffer)
+{
+  return gst_dmabuf_memory_get_fd (gst_buffer_peek_memory (buffer, 0));
+}
+
+static void
+push_main_sized (Scene * scene, guint frame, guint width, guint height)
+{
+  GstBuffer *buffer = new_nv12_buffer (width, height);
+
+  scene->main_fd = picture_fd (buffer);
+  push_picture (scene->test.primary, buffer, frame, 30);
+}
+
+static void
+push_main (Scene * scene, guint frame)
+{
+  push_main_sized (scene, frame, 1920, 1080);
+}
+
+static void
+push_inset (Scene * scene, guint frame)
+{
+  GstBuffer *buffer = new_bgra_buffer (1920, 1080);
+
+  scene->inset_fd = picture_fd (buffer);
+  push_picture (scene->test.secondary, buffer, frame, 30);
+}
+
+static void
+push_both (Scene * scene, guint frame)
+{
+  push_main (scene, frame);
+  push_inset (scene, frame);
+}
+
+/* Lets the deadline of the current interval pass. */
+static void
+pass_deadline (Scene * scene)
+{
+  gst_test_clock_crank (GST_TEST_CLOCK (GST_ELEMENT_CLOCK (scene->element)));
+}
+
+/* The compositor waits on the clock only after it has used all it was given. */
+static void
+wait_until_idle (Scene * scene)
+{
+  gst_test_clock_wait_for_next_pending_id (GST_TEST_CLOCK (GST_ELEMENT_CLOCK
+          (scene->element)), NULL);
+}
+
+static GstBuffer *
+pop_picture (Scene * scene, guint frame, guint rate)
+{
+  GstBuffer *output = g_async_queue_timeout_pop (scene->outputs,
+      5 * G_USEC_PER_SEC);
+  GstClockTime start = gst_util_uint64_scale (frame, GST_SECOND, rate);
+
+  fail_unless (output != NULL, "no picture for frame %u", frame);
+  fail_unless_equals_uint64 (GST_BUFFER_PTS (output), start);
+  fail_unless_equals_uint64 (GST_BUFFER_DURATION (output),
+      gst_util_uint64_scale (frame + 1, GST_SECOND, rate) - start);
+  fail_if (GST_BUFFER_FLAG_IS_SET (output, GST_BUFFER_FLAG_GAP));
+  return output;
+}
+
+/* The harness still holds the previous picture, so a new buffer has a new fd. */
+static void
+expect_alone (Scene * scene, guint frame)
+{
+  const GstMppRgaIm2dRequest *copy = &scene->fake.first_process;
+  GstBuffer *output = pop_picture (scene, frame, 30);
+  gint fd = picture_fd (output);
+
+  fail_unless_equals_int (scene->fake.process_calls, 1);
+  fail_unless_equals_int (scene->fake.composite_calls, 0);
+  fail_unless_equals_int (copy->src_format, RK_FORMAT_BGRA_8888);
+  fail_unless_equals_int (copy->src_fd, scene->inset_fd);
+  fail_unless_equals_int (copy->src_x, 0);
+  fail_unless_equals_int (copy->src_y, 0);
+  fail_unless_equals_int (copy->src_rect_width, 1920);
+  fail_unless_equals_int (copy->src_rect_height, 1080);
+  fail_unless_equals_int (copy->dst_format, RK_FORMAT_YCbCr_420_SP);
+  fail_unless_equals_int (copy->dst_x, 0);
+  fail_unless_equals_int (copy->dst_y, 0);
+  fail_unless_equals_int (copy->dst_rect_width, 1920);
+  fail_unless_equals_int (copy->dst_rect_height, 1080);
+  fail_unless_equals_int (copy->dst_fd, fd);
+  fail_if (fd == scene->last_fd, "frame %u is an old buffer", frame);
+  scene->last_fd = fd;
+  scene->fake.process_calls = 0;
+  gst_buffer_unref (output);
+}
+
+static void
+expect_pair (Scene * scene, guint frame)
+{
+  gst_buffer_unref (pop_picture (scene, frame, 30));
+  fail_unless_equals_int (scene->fake.first_process.src_format,
+      RK_FORMAT_YCbCr_420_SP);
+  fail_unless_equals_int (scene->fake.first_process.src_fd, scene->main_fd);
+  fail_unless_equals_int (scene->fake.composite_calls, 1);
+  scene->fake.process_calls = scene->fake.composite_calls = 0;
+}
+
+GST_START_TEST (test_inset_alone_when_main_is_released)
+{
+  Scene scene;
+  GstRgaCompositorLayout layout;
+  GstPad *inset;
+  gdouble alpha;
+  guint frame;
+
+  scene_init (&scene);
+  inset = gst_element_get_static_pad (scene.element, "sink_1");
+  /* Half opacity and side by side: neither may reach the lone picture. */
+  g_object_set (inset, "alpha", 0.5, NULL);
+  g_object_set (scene.element, "layout",
+      GST_RGA_COMPOSITOR_LAYOUT_PBP_LEFT_RIGHT, NULL);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+
+  /* The clock stands still: the inset does not wait for a main that is gone. */
+  release_input (&scene.test.primary);
+  for (frame = 1; frame < 8; frame++) {
+    push_inset (&scene, frame);
+    expect_alone (&scene, frame);
+  }
+
+  g_object_get (inset, "alpha", &alpha, NULL);
+  g_object_get (scene.element, "layout", &layout, NULL);
+  fail_unless (alpha == 0.5);
+  fail_unless_equals_int (layout, GST_RGA_COMPOSITOR_LAYOUT_PBP_LEFT_RIGHT);
+  gst_object_unref (inset);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_hidden_main_is_replaced_until_it_is_shown)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+
+  set_alpha (&scene, "sink_0", 0.0);
+  for (frame = 1; frame < 4; frame++) {
+    push_both (&scene, frame);
+    expect_alone (&scene, frame);
+  }
+  set_alpha (&scene, "sink_0", 1.0);
+  push_both (&scene, 4);
+  expect_pair (&scene, 4);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_empty_gap_on_main_counts_as_no_picture)
+{
+  Scene scene;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  fail_unless (gst_harness_push_event (scene.test.primary,
+          gst_event_new_gap (gst_util_uint64_scale (1, GST_SECOND, 30),
+              GST_SECOND / 30)));
+  push_inset (&scene, 1);
+  expect_alone (&scene, 1);
+  push_both (&scene, 2);
+  expect_pair (&scene, 2);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* Every loss and return, over and over: no interval without its picture. */
+GST_START_TEST (test_many_losses_and_returns_leave_no_gap)
+{
+  Scene scene;
+  guint frame = 0;
+  guint round;
+
+  scene_init (&scene);
+  for (round = 0; round < 10; round++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame++);
+
+    release_input (&scene.test.primary);
+    push_inset (&scene, frame);
+    expect_alone (&scene, frame++);
+
+    /* The place is back, the camera is not: the deadline sends the picture. */
+    scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 0.0);
+    push_inset (&scene, frame);
+    pass_deadline (&scene);
+    expect_alone (&scene, frame++);
+
+    push_both (&scene, frame);
+    expect_alone (&scene, frame++);
+    set_alpha (&scene, "sink_0", 1.0);
+  }
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+typedef struct
+{
+  GstCaps *caps;
+  guint changes;
+} CapsWatch;
+
+static GstPadProbeReturn
+watch_caps (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  CapsWatch *watch = data;
+  GstEvent *event = GST_PAD_PROBE_INFO_EVENT (info);
+  GstCaps *caps;
+
+  (void) pad;
+  if (GST_EVENT_TYPE (event) != GST_EVENT_CAPS)
+    return GST_PAD_PROBE_OK;
+  gst_event_parse_caps (event, &caps);
+  if (watch->caps && !gst_caps_is_equal (caps, watch->caps))
+    watch->changes++;
+  gst_caps_replace (&watch->caps, caps);
+  return GST_PAD_PROBE_OK;
+}
+
+/* Downstream takes any format. The first one is no change. */
+static void
+watch_format (Scene * scene, CapsWatch * watch)
+{
+  gst_harness_set_sink_caps_str (scene->test.output,
+      "video/x-raw(memory:DMABuf),format=NV12");
+  gst_pad_add_probe (scene->test.output->sinkpad,
+      GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, watch_caps, watch, NULL);
+}
+
+/* 60 fps output, 30 fps inset, no caps forced downstream. */
+GST_START_TEST (test_output_format_and_rate_survive_the_loss)
+{
+  static const gchar *full_range =
+      "video/x-raw(memory:DMABuf),format=NV12,width=1920,height=1080,"
+      "framerate=60/1,interlace-mode=progressive,colorimetry=1:4:16:4";
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  GstVideoColorimetry expected;
+  GstVideoInfo info;
+  GstPad *place;
+  guint tick = 0;
+  guint picture;
+
+  scene_init (&scene);
+  gst_harness_set_sink_caps_str (scene.test.output,
+      "video/x-raw(memory:DMABuf),format=NV12");
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0", full_range, 1.0);
+  push_picture (scene.test.primary, new_nv12_buffer (1920, 1080), 0, 60);
+  push_inset (&scene, 0);
+  gst_buffer_unref (pop_picture (&scene, tick++, 60));
+  watch.caps = gst_pad_get_current_caps (scene.test.output->sinkpad);
+  gst_pad_add_probe (scene.test.output->sinkpad,
+      GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, watch_caps, &watch, NULL);
+
+  /* Each inset picture ends one interval and starts the next. */
+  release_input (&scene.test.primary);
+  for (picture = 1; picture < 4; picture++) {
+    push_inset (&scene, picture);
+    gst_buffer_unref (pop_picture (&scene, tick++, 60));
+    gst_buffer_unref (pop_picture (&scene, tick++, 60));
+  }
+  fail_unless_equals_int (scene.fake.last_process.src_format,
+      RK_FORMAT_BGRA_8888);
+  fail_unless_equals_int (scene.fake.last_process.dst_color_space_mode,
+      IM_RGB_TO_YUV_BT601_FULL);
+
+  /* A place without caps, then the same camera in it. */
+  place = gst_element_request_pad_simple (scene.element, "sink_0");
+  gst_object_unref (place);
+  gst_pad_mark_reconfigure (GST_AGGREGATOR_SRC_PAD (scene.element));
+  push_inset (&scene, picture++);
+  pass_deadline (&scene);
+  gst_buffer_unref (pop_picture (&scene, tick++, 60));
+  pass_deadline (&scene);
+  gst_buffer_unref (pop_picture (&scene, tick++, 60));
+  scene.test.primary = attach_input (&scene, "sink_0", full_range, 0.0);
+  push_inset (&scene, picture++);
+  for (; tick < 11; tick++) {
+    push_picture (scene.test.primary, new_nv12_buffer (1920, 1080), tick, 60);
+    gst_buffer_unref (pop_picture (&scene, tick, 60));
+  }
+  fail_unless_equals_int (watch.changes, 0);
+  gst_video_info_from_caps (&info, watch.caps);
+  gst_video_colorimetry_from_string (&expected, "1:4:16:4");
+  fail_unless (gst_video_colorimetry_is_equal (&info.colorimetry, &expected));
+  fail_unless_equals_int (GST_VIDEO_INFO_FPS_N (&info), 60);
+
+  /* The same camera is shown again. The clock stands still: no picture waits. */
+  set_alpha (&scene, "sink_0", 1.0);
+  push_inset (&scene, picture);
+  scene.fake.composite_calls = 0;
+  for (; tick < 13; tick++) {
+    push_picture (scene.test.primary, new_nv12_buffer (1920, 1080), tick, 60);
+    gst_buffer_unref (pop_picture (&scene, tick, 60));
+  }
+  fail_unless_equals_int (scene.fake.composite_calls, 2);
+  fail_unless_equals_int (watch.changes, 0);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+static gboolean
+has_color (GstCaps * caps, const gchar * color)
+{
+  GstVideoColorimetry expected;
+  GstVideoInfo info;
+
+  return gst_video_info_from_caps (&info, caps) &&
+      gst_video_colorimetry_from_string (&expected, color) &&
+      gst_video_colorimetry_is_equal (&info.colorimetry, &expected);
+}
+
+/* A new format makes the encoder start over. Another camera may cost that
+ * once, when viewers see it, not while it is hidden or has sent nothing. */
+static void
+check_another_camera (gboolean hidden, gint width, gint height)
+{
+  gchar *other = g_strdup_printf ("video/x-raw(memory:DMABuf),format=NV12,"
+      "width=%d,height=%d,framerate=30/1,interlace-mode=progressive,"
+      "colorimetry=bt709", width, height);
+  Scene scene;
+  const GstMppRgaIm2dRequest *copy = &scene.fake.first_process;
+  GstVideoInfo info;
+  CapsWatch watch = { NULL, 0 };
+  guint frame;
+
+  scene_init_with_color (&scene, "1:4:16:4");
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  fail_unless (has_color (watch.caps, "1:4:16:4"));
+
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0", other,
+      hidden ? 0.0 : 1.0);
+  for (frame = 1; frame < 4; frame++) {
+    if (hidden)
+      push_main_sized (&scene, frame, width, height);
+    push_inset (&scene, frame);
+    if (!hidden)
+      pass_deadline (&scene);
+    expect_alone (&scene, frame);
+  }
+  fail_unless_equals_int (watch.changes, 0);
+
+  /* The label changes with the first picture, only once and without a wait.
+   * The size never does: the whole camera fills it. */
+  set_alpha (&scene, "sink_0", 1.0);
+  for (; frame < 7; frame++) {
+    push_main_sized (&scene, frame, width, height);
+    push_inset (&scene, frame);
+    expect_pair (&scene, frame);
+    fail_unless_equals_int (watch.changes, 1);
+    fail_unless_equals_int (copy->src_rect_width, width);
+    fail_unless_equals_int (copy->src_rect_height, height);
+    fail_unless_equals_int (copy->dst_rect_width, 1920);
+    fail_unless_equals_int (copy->dst_rect_height, 1080);
+  }
+  fail_unless (has_color (watch.caps, "bt709"));
+  fail_unless (gst_video_info_from_caps (&info, watch.caps));
+  fail_unless_equals_int (GST_VIDEO_INFO_WIDTH (&info), 1920);
+  fail_unless_equals_int (GST_VIDEO_INFO_HEIGHT (&info), 1080);
+  gst_caps_unref (watch.caps);
+  g_free (other);
+  scene_clear (&scene);
+}
+
+GST_START_TEST (test_hidden_other_camera_keeps_the_output_format)
+{
+  check_another_camera (TRUE, 1920, 1080);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_other_camera_without_pictures_keeps_the_output_format)
+{
+  check_another_camera (FALSE, 1920, 1080);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_smaller_hidden_camera_keeps_the_output_size)
+{
+  check_another_camera (TRUE, 1280, 720);
+}
+GST_END_TEST;
+
+/* A camera on air that changes its own format is followed as without the
+ * switch. */
+GST_START_TEST (test_visible_main_changes_the_output_format)
+{
+  guint on;
+
+  for (on = 0; on < 2; on++) {
+    Scene scene;
+    CapsWatch watch = { NULL, 0 };
+
+    scene_init (&scene);
+    g_object_set (scene.element, "inset-alone", on, NULL);
+    watch_format (&scene, &watch);
+    push_both (&scene, 0);
+    expect_pair (&scene, 0);
+    gst_harness_set_src_caps_str (scene.test.primary,
+        PRIMARY_CAPS ",colorimetry=1:4:16:4");
+    push_both (&scene, 1);
+    pass_deadline (&scene);
+    expect_pair (&scene, 1);
+    push_both (&scene, 2);
+    expect_pair (&scene, 2);
+    fail_unless_equals_int (watch.changes, 1);
+    fail_unless (has_color (watch.caps, "1:4:16:4"));
+    gst_caps_unref (watch.caps);
+    scene_clear (&scene);
+  }
+}
+GST_END_TEST;
+
+/* The camera is hidden again while the compositor deals with its reveal. */
+GST_START_TEST (test_new_format_comes_with_a_picture_of_its_camera)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=1:4:16:4", 0.0);
+  push_both (&scene, 1);
+  expect_alone (&scene, 1);
+
+  set_alpha (&scene, "sink_0", 1.0);
+  push_both (&scene, 2);
+  wait_until_idle (&scene);
+  set_alpha (&scene, "sink_0", 0.0);
+  push_both (&scene, 3);
+  gst_buffer_unref (pop_picture (&scene, 2, 30));
+  gst_buffer_unref (pop_picture (&scene, 3, 30));
+  wait_until_idle (&scene);
+  fail_unless (watch.changes == scene.fake.composite_calls,
+      "%u new formats, camera drawn in %u pictures", watch.changes,
+      scene.fake.composite_calls);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The same with the write in every gap the compositor leaves, one per round. */
+GST_START_TEST (test_hide_in_every_gap_of_a_reveal)
+{
+  const gchar *colors[] = { "bt709", "1:4:16:4" };
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  guint before = 0, after = 0, frame = 0, on_air = 0, gap;
+  gboolean fired = TRUE;
+
+  scene_init_with_color (&scene, colors[0]);
+  watch_format (&scene, &watch);
+  push_both (&scene, frame);
+  expect_pair (&scene, frame++);
+
+  for (gap = 0; fired; gap++) {
+    gchar *other = g_strdup_printf (PRIMARY_CAPS ",colorimetry=%s",
+        colors[!on_air]);
+    LayoutEdit edit = {
+      .element = scene.element,
+      .tester = g_thread_self (),
+      .skip = gap,
+    };
+    gboolean drawn;
+
+    fail_unless (gap < 1000);
+    release_input (&scene.test.primary);
+    scene.test.primary = attach_input (&scene, "sink_0", other, 0.0);
+    g_free (other);
+    push_both (&scene, frame);
+    expect_alone (&scene, frame++);
+    wait_until_idle (&scene);
+    watch.changes = 0;
+
+    edit.primary = gst_element_get_static_pad (scene.element, "sink_0");
+    set_alpha (&scene, "sink_0", 1.0);
+    arm_live_edit (&edit, NULL, hide_main);
+    push_both (&scene, frame);
+    gst_buffer_unref (pop_picture (&scene, frame++, 30));
+    wait_until_idle (&scene);
+    fired = !g_atomic_pointer_compare_and_exchange (&live_edit, &edit, NULL);
+    drawn = scene.fake.composite_calls > 0;
+    fail_unless (watch.changes == (drawn ? 1 : 0),
+        "gap %u: %u new formats, camera %s", gap, watch.changes,
+        drawn ? "drawn" : "hidden");
+    if (drawn) {
+      on_air = !on_air;
+      after++;
+    } else {
+      before++;
+    }
+    fail_unless (has_color (watch.caps, colors[on_air]));
+    scene.fake.process_calls = scene.fake.composite_calls = 0;
+
+    push_both (&scene, frame);
+    if (fired)
+      expect_alone (&scene, frame++);
+    else
+      expect_pair (&scene, frame++);
+    fail_unless_equals_int (watch.changes, drawn ? 1 : 0);
+    gst_object_unref (edit.primary);
+  }
+  fail_unless (before > 0 && after > 1, "%u before, %u after", before, after);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* A flush takes the picture of the revealed camera before it was drawn. */
+GST_START_TEST (test_flushed_camera_keeps_the_output_format)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  GstSegment segment;
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=1:4:16:4", 0.0);
+  push_both (&scene, 1);
+  expect_alone (&scene, 1);
+
+  set_alpha (&scene, "sink_0", 1.0);
+  push_main (&scene, 2);
+  fail_unless (gst_harness_push_event (scene.test.primary,
+          gst_event_new_flush_start ()));
+  fail_unless (gst_harness_push_event (scene.test.primary,
+          gst_event_new_flush_stop (TRUE)));
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  fail_unless (gst_harness_push_event (scene.test.primary,
+          gst_event_new_segment (&segment)));
+  push_inset (&scene, 2);
+  pass_deadline (&scene);
+  expect_alone (&scene, 2);
+  fail_unless_equals_int (watch.changes, 0);
+
+  push_both (&scene, 3);
+  expect_pair (&scene, 3);
+  fail_unless_equals_int (watch.changes, 1);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* Off means today's rules at once: the format of sink_0, drawn or not. */
+GST_START_TEST (test_switch_off_takes_the_format_of_the_main)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=1:4:16:4", 0.0);
+  push_both (&scene, 1);
+  expect_alone (&scene, 1);
+  wait_until_idle (&scene);
+
+  g_object_set (scene.element, "inset-alone", FALSE, NULL);
+  push_both (&scene, 2);
+  expect_pair (&scene, 2);
+  fail_unless_equals_int (watch.changes, 1);
+  fail_unless (has_color (watch.caps, "1:4:16:4"));
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* Downstream takes one color label only. Pictures go on, labelled with it. */
+GST_START_TEST (test_fixed_output_label_stays)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  guint frame;
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  gst_harness_set_sink_caps_str (scene.test.output,
+      PRIMARY_CAPS ",colorimetry=bt709");
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  push_inset (&scene, 1);
+  expect_alone (&scene, 1);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=1:4:16:4", 1.0);
+  for (frame = 2; frame < 5; frame++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+  }
+  fail_unless_equals_int (watch.changes, 0);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The camera on air changes its format and is lost before the output took it.
+ * The hidden one that follows gets none of that. */
+GST_START_TEST (test_loss_during_a_format_change_keeps_the_output_format)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  guint frame;
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  gst_harness_set_src_caps_str (scene.test.primary,
+      PRIMARY_CAPS ",colorimetry=1:4:16:4");
+  push_both (&scene, 1);
+  wait_until_idle (&scene);
+  release_input (&scene.test.primary);
+  pass_deadline (&scene);
+  expect_alone (&scene, 1);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=bt2020", 0.0);
+  for (frame = 2; frame < 4; frame++) {
+    push_both (&scene, frame);
+    expect_alone (&scene, frame);
+  }
+  fail_unless_equals_int (watch.changes, 0);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The output keeps its rate, whatever the new camera says. The clock stands
+ * still, so no picture waits either. */
+GST_START_TEST (test_other_rate_does_not_hold_back_the_pictures)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+  guint frame;
+
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  push_inset (&scene, 1);
+  expect_alone (&scene, 1);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      "video/x-raw(memory:DMABuf),format=NV12,width=1920,height=1080,"
+      "framerate=60/1,interlace-mode=progressive", 1.0);
+  for (frame = 2; frame < 6; frame++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+  }
+  fail_unless_equals_int (watch.changes, 0);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The inset must not flash over the whole output while a Start waits for the
+ * main camera: no place, an empty place, a hidden camera. */
+GST_START_TEST (test_inset_waits_for_the_first_main_picture)
+{
+  guint i;
+
+  for (i = 0; i < 3; i++) {
+    Scene scene;
+    guint frame;
+
+    scene_init (&scene);
+    if (i == 0)
+      release_input (&scene.test.primary);
+    if (i == 2)
+      set_alpha (&scene, "sink_0", 0.0);
+    for (frame = 0; frame < 3; frame++) {
+      if (i == 2)
+        push_main (&scene, frame);
+      push_inset (&scene, frame);
+      if (i == 1)
+        pass_deadline (&scene);
+      wait_until_idle (&scene);
+    }
+    if (i == 0)
+      scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 1.0);
+    set_alpha (&scene, "sink_0", 1.0);
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+    scene_clear (&scene);
+  }
+}
+GST_END_TEST;
+
+GST_START_TEST (test_restart_waits_for_the_main_picture_again)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  release_input (&scene.test.secondary);
+  gst_element_set_state (scene.element, GST_STATE_NULL);
+  gst_element_set_state (scene.element, GST_STATE_PLAYING);
+  scene.test.secondary = attach_input (&scene, "sink_1", SECONDARY_CAPS, 1.0);
+  for (frame = 0; frame < 2; frame++) {
+    push_inset (&scene, frame);
+    wait_until_idle (&scene);
+  }
+  scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 1.0);
+  push_both (&scene, frame);
+  expect_pair (&scene, frame);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* End of stream on the main place means Stop, also while the camera hides. */
+GST_START_TEST (test_inset_does_not_cover_a_main_at_end_of_stream)
+{
+  guint hidden;
+
+  for (hidden = 0; hidden < 2; hidden++) {
+    Scene scene;
+    GstBuffer *output = NULL;
+    guint frame;
+
+    scene_init (&scene);
+    push_both (&scene, 0);
+    expect_pair (&scene, 0);
+    if (hidden) {
+      set_alpha (&scene, "sink_0", 0.0);
+      push_both (&scene, 1);
+      expect_alone (&scene, 1);
+    }
+    fail_unless (gst_harness_push_event (scene.test.primary,
+            gst_event_new_eos ()));
+    for (frame = 1 + hidden; frame < 5; frame++)
+      push_inset (&scene, frame);
+    fail_unless (gst_harness_push_event (scene.test.secondary,
+            gst_event_new_eos ()));
+    do {
+      gst_clear_buffer (&output);
+      fail_unless (gst_harness_pull_until_eos (scene.test.output, &output));
+    } while (output);
+    /* Fails if there was a picture beyond those expected above. */
+    scene_clear (&scene);
+  }
+}
+GST_END_TEST;
+
+/* Opacity 0 means never drawn. With nothing left to draw the interval has no
+ * picture, no error, and time goes on. */
+GST_START_TEST (test_nothing_visible_sends_no_picture)
+{
+  Scene scene;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  set_alpha (&scene, "sink_0", 0.0);
+  set_alpha (&scene, "sink_1", 0.0);
+  push_both (&scene, 1);
+  wait_until_idle (&scene);
+  release_input (&scene.test.primary);
+  push_inset (&scene, 2);
+  wait_until_idle (&scene);
+  set_alpha (&scene, "sink_1", 1.0);
+  push_inset (&scene, 3);
+  expect_alone (&scene, 3);
+
+  scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 0.0);
+  release_input (&scene.test.secondary);
+  push_main (&scene, 4);
+  wait_until_idle (&scene);
+  fail_unless_equals_int (scene.fake.process_calls, 0);
+  fail_unless_equals_int (scene.fake.composite_calls, 0);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_inset_alone_off_changes_nothing)
+{
+  Scene scene;
+
+  scene_init (&scene);
+  g_object_set (scene.element, "inset-alone", FALSE, NULL);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  set_alpha (&scene, "sink_0", 0.0);
+  push_both (&scene, 1);
+  expect_pair (&scene, 1);
+  fail_unless_equals_int (scene.fake.last_composite.src_alpha, 0);
+  release_input (&scene.test.primary);
+  push_inset (&scene, 2);
+  wait_until_idle (&scene);
+  push_inset (&scene, 3);
+  wait_until_idle (&scene);
+  scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 1.0);
+  push_both (&scene, 4);
+  expect_pair (&scene, 4);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* A main that is late, silent or only unlinked keeps its last picture. */
+GST_START_TEST (test_main_without_new_pictures_stays_in_the_layout)
+{
+  Scene scene;
+  GstPad *place;
+  guint frame;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  push_inset (&scene, 1);
+  pass_deadline (&scene);
+  expect_pair (&scene, 1);
+
+  /* Picture 1 comes after its turn, picture 2 in time. Dropping the late one
+   * costs GStreamer the rest of the interval. */
+  push_main (&scene, 1);
+  push_both (&scene, 2);
+  pass_deadline (&scene);
+  expect_pair (&scene, 2);
+
+  place = gst_element_get_static_pad (scene.element, "sink_0");
+  gst_pad_unlink (scene.test.primary->srcpad, place);
+  for (frame = 3; frame < 6; frame++) {
+    push_inset (&scene, frame);
+    pass_deadline (&scene);
+    expect_pair (&scene, frame);
+  }
+  fail_unless_equals_int (gst_pad_link (scene.test.primary->srcpad, place),
+      GST_PAD_LINK_OK);
+  gst_object_unref (place);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_silent_inset_repeats_in_new_buffers)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  push_inset (&scene, 1);
+  expect_alone (&scene, 1);
+  for (frame = 2; frame < 5; frame++) {
+    pass_deadline (&scene);
+    expect_alone (&scene, frame);
+  }
+  push_inset (&scene, frame);
+  expect_alone (&scene, frame);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_released_inset_leaves_the_main_untouched)
+{
+  Scene scene;
+  GstBuffer *input, *output;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.secondary);
+  input = new_nv12_buffer (1920, 1080);
+  gst_buffer_ref (input);
+  push_picture (scene.test.primary, input, 1, 30);
+  output = pop_picture (&scene, 1, 30);
+  fail_unless (output == input);
+  fail_unless_equals_int (scene.fake.process_calls, 0);
+  gst_buffer_unref (output);
+  gst_buffer_unref (input);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_refused_lone_inset_is_a_counted_error)
+{
+  Scene scene;
+  GstMessage *message;
+  GError *error = NULL;
+  guint64 dropped, fallback, rejected;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  process_status = IM_STATUS_FAILED;
+  push_inset (&scene, 1);
+  message = pop_error (scene.bus);
+  process_status = IM_STATUS_SUCCESS;
+  gst_message_parse_error (message, &error, NULL);
+  fail_unless (g_error_matches (error, GST_CORE_ERROR,
+          GST_CORE_ERROR_NEGOTIATION));
+  g_object_get (scene.element, "conversion-dropped-frames", &dropped,
+      "conversion-fallback-frames", &fallback, "layout-rejections", &rejected,
+      NULL);
+  fail_unless_equals_uint64 (dropped, 1);
+  fail_unless_equals_uint64 (fallback, 0);
+  fail_unless_equals_uint64 (rejected, 0);
+  g_clear_error (&error);
+  gst_message_unref (message);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+static void
+show_main (LayoutEdit * edit)
+{
+  g_object_set (edit->primary, "alpha", 1.0, NULL);
+}
+
+static void
+hide_both (LayoutEdit * edit)
+{
+  g_object_set (edit->inset, "alpha", 0.0, NULL);
+  hide_main (edit);
+}
+
+static void
+switch_off (LayoutEdit * edit)
+{
+  g_object_set (edit->element, "inset-alone", FALSE, NULL);
+}
+
+/* Takes the picture off the pad, without the lock that guards the rest. */
+static void
+flush_main (LayoutEdit * edit)
+{
+  GstSegment segment;
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  fail_unless (gst_pad_send_event (edit->primary,
+          gst_event_new_flush_start ()));
+  fail_unless (gst_pad_send_event (edit->primary,
+          gst_event_new_flush_stop (TRUE)));
+  fail_unless (gst_pad_send_event (edit->primary,
+          gst_event_new_segment (&segment)));
+}
+
+/* Each write lands after the compositor chose what frame shows. That frame
+ * stays whole, the next one follows. */
+static void
+edit_inside_frame (Scene * scene, void (*write) (LayoutEdit * edit),
+    guint frame)
+{
+  LayoutEdit edit = {
+    .element = scene->element,
+    .primary = gst_element_get_static_pad (scene->element, "sink_0"),
+    .inset = gst_element_get_static_pad (scene->element, "sink_1"),
+    .tester = g_thread_self (),
+  };
+
+  /* The compositor takes the lock of the main place first. An edit of both
+   * places needs both free. */
+  arm_live_edit (&edit, GST_OBJECT_GET_LOCK (write == hide_both ||
+          write == flush_main ? edit.inset : edit.primary), write);
+  push_both (scene, frame);
+  wait_until_idle (scene);
+  fail_unless (g_atomic_pointer_get (&live_edit) == NULL);
+  gst_object_unref (edit.primary);
+  gst_object_unref (edit.inset);
+}
+
+GST_START_TEST (test_change_inside_a_frame_starts_with_the_next)
+{
+  Scene scene;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  edit_inside_frame (&scene, hide_main, 1);
+  expect_pair (&scene, 1);
+  fail_unless_equals_int (scene.fake.last_composite.src_alpha, 255);
+  edit_inside_frame (&scene, show_main, 2);
+  expect_alone (&scene, 2);
+  edit_inside_frame (&scene, hide_both, 3);
+  expect_pair (&scene, 3);
+  fail_unless_equals_int (scene.fake.last_composite.src_alpha, 255);
+  push_both (&scene, 4);
+  wait_until_idle (&scene);
+
+  set_alpha (&scene, "sink_1", 1.0);
+  edit_inside_frame (&scene, switch_off, 5);
+  expect_alone (&scene, 5);
+  /* Off again means today's blend, whatever the opacity. */
+  push_both (&scene, 6);
+  expect_pair (&scene, 6);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* What was chosen is what is drawn, also when the pad is empty by then. */
+GST_START_TEST (test_flush_inside_a_frame_keeps_the_choice)
+{
+  Scene scene;
+  CapsWatch watch = { NULL, 0 };
+
+  /* The very first picture: the inset must not take its place. */
+  scene_init (&scene);
+  watch_format (&scene, &watch);
+  push_inset (&scene, 0);
+  pass_deadline (&scene);
+  wait_until_idle (&scene);
+  edit_inside_frame (&scene, flush_main, 1);
+  expect_pair (&scene, 1);
+
+  /* Another camera: its label and its picture belong together. */
+  release_input (&scene.test.primary);
+  scene.test.primary = attach_input (&scene, "sink_0",
+      PRIMARY_CAPS ",colorimetry=1:4:16:4", 0.0);
+  push_both (&scene, 2);
+  expect_alone (&scene, 2);
+  set_alpha (&scene, "sink_0", 1.0);
+  edit_inside_frame (&scene, flush_main, 3);
+  expect_pair (&scene, 3);
+  fail_unless_equals_int (watch.changes, 1);
+  push_both (&scene, 4);
+  expect_pair (&scene, 4);
+  fail_unless_equals_int (watch.changes, 1);
+  gst_caps_unref (watch.caps);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The hardware would show it, see improcess() above. It refuses the scaling
+ * here, so a hidden inset may not even be prepared. */
+GST_START_TEST (test_hidden_inset_is_never_touched)
+{
+  const GstRgaCompositorLayout layouts[] = {
+    GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT,
+    GST_RGA_COMPOSITOR_LAYOUT_PBP_LEFT_RIGHT,
+  };
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (layouts); i++) {
+    Scene scene;
+    GstBuffer *output;
+    guint frame;
+
+    scene_init (&scene);
+    g_object_set (scene.element, "layout", layouts[i], NULL);
+    set_alpha (&scene, "sink_1", 0.0);
+    scene.fake.fail_overlay_scale = TRUE;
+    for (frame = 0; frame < 3; frame++) {
+      push_both (&scene, frame);
+      output = pop_picture (&scene, frame, 30);
+      /* The main camera itself, as when the inset is released. */
+      fail_unless_equals_int (picture_fd (output), scene.main_fd);
+      gst_buffer_unref (output);
+    }
+    fail_unless_equals_int (scene.fake.process_calls, 0);
+    fail_unless_equals_int (scene.fake.composite_calls, 0);
+    fail_unless_equals_int (shown_insets, 0);
+    scene.fake.fail_overlay_scale = FALSE;
+    set_alpha (&scene, "sink_1", 1.0);
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+    fail_unless_equals_int (shown_insets, 1);
+    scene_clear (&scene);
+  }
+}
+GST_END_TEST;
+
+static void
+set_true (gpointer data, GstMiniObject * object)
+{
+  (void) object;
+  *(gboolean *) data = TRUE;
+}
+
+/* The compositor writes the time of each output into its header. A main camera
+ * that misses a deadline is shown again, and downstream may still hold the
+ * first picture. */
+GST_START_TEST (test_repeated_main_leaves_the_queued_picture_alone)
+{
+  Scene scene;
+  GstBuffer *main_buffer, *output[3];
+  gboolean freed = FALSE;
+  guint frame, i;
+
+  scene_init (&scene);
+  set_alpha (&scene, "sink_1", 0.0);
+  main_buffer = new_nv12_buffer (1920, 1080);
+  /* A picture that upstream repeated carries this flag. It is not empty. */
+  GST_BUFFER_FLAG_SET (main_buffer, GST_BUFFER_FLAG_GAP);
+  gst_mini_object_weak_ref (GST_MINI_OBJECT (main_buffer), set_true, &freed);
+  scene.main_fd = picture_fd (main_buffer);
+  push_picture (scene.test.primary, main_buffer, 0, 30);
+  push_inset (&scene, 0);
+  output[0] = pop_picture (&scene, 0, 30);
+  for (frame = 1; frame < 3; frame++) {
+    push_inset (&scene, frame);
+    pass_deadline (&scene);
+    output[frame] = pop_picture (&scene, frame, 30);
+  }
+  for (i = 0; i < 3; i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (output[i]),
+        gst_util_uint64_scale (i, GST_SECOND, 30));
+    fail_unless_equals_uint64 (GST_BUFFER_DURATION (output[i]),
+        gst_util_uint64_scale (i + 1, GST_SECOND, 30) -
+        GST_BUFFER_PTS (output[i]));
+    fail_unless (output[i] != output[(i + 1) % 3], "one header for two times");
+    fail_unless_equals_int (picture_fd (output[i]), scene.main_fd);
+    fail_unless (gst_buffer_get_video_meta (output[i]) != NULL);
+  }
+  fail_unless_equals_int (scene.fake.process_calls, 0);
+  fail_unless_equals_int (scene.fake.composite_calls, 0);
+
+  /* The camera may take its buffer back only after the last of them. */
+  push_both (&scene, 3);
+  gst_buffer_unref (pop_picture (&scene, 3, 30));
+  for (i = 0; i < 4; i++)
+    gst_buffer_unref (gst_harness_pull (scene.test.output));
+  gst_buffer_unref (output[0]);
+  gst_buffer_unref (output[1]);
+  fail_if (freed);
+  gst_buffer_unref (output[2]);
+  fail_unless (freed);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* Opacity follows time, not a write. */
+static void
+schedule_alpha (Scene * scene, const gchar * name, gdouble before,
+    guint frame, gdouble after)
+{
+  GstPad *pad = gst_element_get_static_pad (scene->element, name);
+  GstControlSource *source = gst_interpolation_control_source_new ();
+  GstTimedValueControlSource *values =
+      GST_TIMED_VALUE_CONTROL_SOURCE (source);
+
+  g_object_set (source, "mode", GST_INTERPOLATION_MODE_NONE, NULL);
+  gst_timed_value_control_source_set (values, 0, before);
+  gst_timed_value_control_source_set (values,
+      gst_util_uint64_scale (frame, GST_SECOND, 30), after);
+  fail_unless (gst_object_add_control_binding (GST_OBJECT (pad),
+          gst_direct_control_binding_new (GST_OBJECT (pad), "alpha", source)));
+  gst_object_unref (source);
+  gst_object_unref (pad);
+}
+
+/* Nothing is shown until frame 3, so no output can carry the change along. */
+GST_START_TEST (test_timed_reveal_of_the_main_does_not_stall)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  set_alpha (&scene, "sink_0", 0.0);
+  schedule_alpha (&scene, "sink_0", 0.0, 3, 1.0);
+  for (frame = 0; frame < 3; frame++) {
+    push_both (&scene, frame);
+    wait_until_idle (&scene);
+  }
+  for (; frame < 5; frame++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+  }
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_timed_return_from_nothing_does_not_stall)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  push_both (&scene, 0);
+  expect_pair (&scene, 0);
+  set_alpha (&scene, "sink_0", 0.0);
+  set_alpha (&scene, "sink_1", 0.0);
+  schedule_alpha (&scene, "sink_1", 0.0, 3, 1.0);
+  for (frame = 1; frame < 3; frame++) {
+    push_both (&scene, frame);
+    wait_until_idle (&scene);
+  }
+  for (; frame < 5; frame++) {
+    push_both (&scene, frame);
+    expect_alone (&scene, frame);
+  }
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The main camera counts as seen only once it is on air. Hidden from time
+ * zero, or refused by the hardware, it is not. Its opacity still reads 1 here
+ * until the schedule is applied. */
+GST_START_TEST (test_timed_hide_at_start_does_not_flash_the_inset)
+{
+  Scene scene;
+  guint frame;
+
+  scene_init (&scene);
+  schedule_alpha (&scene, "sink_0", 0.0, 2, 1.0);
+  for (frame = 0; frame < 2; frame++) {
+    push_both (&scene, frame);
+    wait_until_idle (&scene);
+  }
+  push_both (&scene, 2);
+  expect_pair (&scene, 2);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_write_inside_the_first_frame_does_not_flash)
+{
+  Scene scene;
+
+  scene_init (&scene);
+  /* Negotiation takes the same lock, so let an empty interval finish it. */
+  push_inset (&scene, 0);
+  pass_deadline (&scene);
+  wait_until_idle (&scene);
+  edit_inside_frame (&scene, hide_main, 1);
+  expect_pair (&scene, 1);
+  push_both (&scene, 2);
+  expect_alone (&scene, 2);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_main_that_was_refused_does_not_count_as_seen)
+{
+  Scene scene;
+  GstVideoAggregatorClass *klass;
+  GstBuffer *output = NULL;
+
+  scene_init (&scene);
+  klass = GST_VIDEO_AGGREGATOR_GET_CLASS (scene.element);
+  scene.fake.fail_overlay_scale = TRUE;
+  push_both (&scene, 0);
+  gst_message_unref (pop_error (scene.bus));
+  /* Returns once the loop has ended because of the refusal. Both pictures are
+   * still there, so the choice can be asked for directly. */
+  gst_pad_pause_task (GST_AGGREGATOR_SRC_PAD (scene.element));
+  set_alpha (&scene, "sink_0", 0.0);
+  fail_unless_equals_int (klass->create_output_buffer (GST_VIDEO_AGGREGATOR
+          (scene.element), &output), GST_FLOW_OK);
+  fail_unless (output == NULL, "the inset would flash");
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* The engine sends the inset in the shape of the output. Any other shape is
+ * stretched, never cropped and without bars. */
+GST_START_TEST (test_lone_inset_of_another_shape_is_stretched)
+{
+  Scene scene;
+  const GstMppRgaIm2dRequest *copy = &scene.fake.last_process;
+
+  scene_init (&scene);
+  release_input (&scene.test.secondary);
+  scene.test.secondary = attach_input (&scene, "sink_1",
+      "video/x-raw(memory:DMABuf),format=BGRA,width=1440,height=1080,"
+      "framerate=30/1,interlace-mode=progressive", 1.0);
+  push_main (&scene, 0);
+  push_picture (scene.test.secondary, new_bgra_buffer (1440, 1080), 0, 30);
+  expect_pair (&scene, 0);
+  release_input (&scene.test.primary);
+  push_picture (scene.test.secondary, new_bgra_buffer (1440, 1080), 1, 30);
+  gst_buffer_unref (pop_picture (&scene, 1, 30));
+  fail_unless_equals_int (copy->src_rect_width, 1440);
+  fail_unless_equals_int (copy->src_rect_height, 1080);
+  fail_unless_equals_int (copy->dst_rect_width, 1920);
+  fail_unless_equals_int (copy->dst_rect_height, 1080);
+  scene_clear (&scene);
+}
+GST_END_TEST;
+
+/* Pair, inset alone, empty place, hidden main, nothing visible, both silent. */
+GST_START_TEST (test_stop_in_every_state_releases_everything)
+{
+  guint state;
+
+  for (state = 0; state < 6; state++) {
+    Scene scene;
+    GWeakRef compositor, allocator;
+
+    scene_init (&scene);
+    g_weak_ref_init (&compositor, scene.element);
+    g_weak_ref_init (&allocator, scene.test.allocator);
+    push_both (&scene, 0);
+    expect_pair (&scene, 0);
+    if (state > 0 && state != 3 && state != 4)
+      release_input (&scene.test.primary);
+    if (state == 2)
+      scene.test.primary = attach_input (&scene, "sink_0", PRIMARY_CAPS, 0.0);
+    if (state == 3 || state == 4)
+      set_alpha (&scene, "sink_0", 0.0);
+    if (state == 4)
+      set_alpha (&scene, "sink_1", 0.0);
+    if (state == 3 || state == 4)
+      push_main (&scene, 1);
+    if (state > 0)
+      push_inset (&scene, 1);
+    if (state == 2)
+      pass_deadline (&scene);
+    if (state > 0 && state != 4)
+      expect_alone (&scene, 1);
+    if (state == 5) {
+      pass_deadline (&scene);
+      expect_alone (&scene, 2);
+    }
+    fail_if (gst_element_set_state (scene.element, GST_STATE_NULL) ==
+        GST_STATE_CHANGE_FAILURE);
+    scene_clear (&scene);
+    fail_unless (g_weak_ref_get (&compositor) == NULL, "state %u", state);
+    fail_unless (g_weak_ref_get (&allocator) == NULL, "state %u", state);
+    g_weak_ref_clear (&compositor);
+    g_weak_ref_clear (&allocator);
+  }
+}
+GST_END_TEST;
+
 GST_START_TEST (test_unavailable_backend_fails_ready_but_factory_remains)
 {
   FakeRga fake = {
@@ -1618,6 +3095,47 @@ rgacompositor_suite (void)
       test_both_inputs_propose_shared_dmabuf_allocator);
   tcase_add_test (test_case,
       test_missing_secondary_passthroughs_primary_without_rga);
+  tcase_add_test (test_case, test_inset_alone_when_main_is_released);
+  tcase_add_test (test_case, test_hidden_main_is_replaced_until_it_is_shown);
+  tcase_add_test (test_case, test_empty_gap_on_main_counts_as_no_picture);
+  tcase_add_test (test_case, test_many_losses_and_returns_leave_no_gap);
+  tcase_add_test (test_case, test_output_format_and_rate_survive_the_loss);
+  tcase_add_test (test_case, test_hidden_other_camera_keeps_the_output_format);
+  tcase_add_test (test_case,
+      test_other_camera_without_pictures_keeps_the_output_format);
+  tcase_add_test (test_case, test_smaller_hidden_camera_keeps_the_output_size);
+  tcase_add_test (test_case, test_visible_main_changes_the_output_format);
+  tcase_add_test (test_case,
+      test_new_format_comes_with_a_picture_of_its_camera);
+  tcase_add_test (test_case, test_hide_in_every_gap_of_a_reveal);
+  tcase_add_test (test_case, test_flushed_camera_keeps_the_output_format);
+  tcase_add_test (test_case, test_switch_off_takes_the_format_of_the_main);
+  tcase_add_test (test_case, test_fixed_output_label_stays);
+  tcase_add_test (test_case,
+      test_loss_during_a_format_change_keeps_the_output_format);
+  tcase_add_test (test_case, test_other_rate_does_not_hold_back_the_pictures);
+  tcase_add_test (test_case, test_inset_waits_for_the_first_main_picture);
+  tcase_add_test (test_case, test_restart_waits_for_the_main_picture_again);
+  tcase_add_test (test_case, test_inset_does_not_cover_a_main_at_end_of_stream);
+  tcase_add_test (test_case, test_nothing_visible_sends_no_picture);
+  tcase_add_test (test_case, test_inset_alone_off_changes_nothing);
+  tcase_add_test (test_case,
+      test_main_without_new_pictures_stays_in_the_layout);
+  tcase_add_test (test_case, test_silent_inset_repeats_in_new_buffers);
+  tcase_add_test (test_case, test_released_inset_leaves_the_main_untouched);
+  tcase_add_test (test_case, test_refused_lone_inset_is_a_counted_error);
+  tcase_add_test (test_case, test_change_inside_a_frame_starts_with_the_next);
+  tcase_add_test (test_case, test_flush_inside_a_frame_keeps_the_choice);
+  tcase_add_test (test_case, test_hidden_inset_is_never_touched);
+  tcase_add_test (test_case,
+      test_repeated_main_leaves_the_queued_picture_alone);
+  tcase_add_test (test_case, test_timed_reveal_of_the_main_does_not_stall);
+  tcase_add_test (test_case, test_timed_return_from_nothing_does_not_stall);
+  tcase_add_test (test_case, test_timed_hide_at_start_does_not_flash_the_inset);
+  tcase_add_test (test_case, test_write_inside_the_first_frame_does_not_flash);
+  tcase_add_test (test_case, test_main_that_was_refused_does_not_count_as_seen);
+  tcase_add_test (test_case, test_lone_inset_of_another_shape_is_stretched);
+  tcase_add_test (test_case, test_stop_in_every_state_releases_everything);
   tcase_add_test (test_case,
       test_unavailable_backend_fails_ready_but_factory_remains);
   suite_add_tcase (suite, test_case);

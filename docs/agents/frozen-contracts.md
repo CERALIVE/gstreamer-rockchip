@@ -221,8 +221,47 @@ The following are compatibility contracts, not cleanup opportunities:
   are distinct. The Rock BRIO-primary/Osmo-secondary startup repair, host RED/GREEN
   and same-run output controls are recorded in
   [`docs/notes/compositor-primary-startup.md`](../notes/compositor-primary-startup.md).
-  Permanent primary absence still yields no output; secondary-only fallback is
-  not implemented by this rule.
+  Permanent primary absence still yields no output unless `inset-alone` is on.
+
+  **`inset-alone` [EXISTS, hardware NOT-RUN].** Element property, boolean,
+  default `false`, which keeps the behavior above in every case. An engine finds
+  out about it with a property lookup, not a version number. When it is `true`:
+
+  | `sink_0` | `sink_1` | Output |
+  |---|---|---|
+  | has a picture, `alpha` above 0 | has a picture, `alpha` above 0 | the layout, as without the switch |
+  | has a picture, `alpha` above 0 | no picture, or `alpha` 0 | `sink_0` over the whole output |
+  | no pad, no picture, or `alpha` 0 | has a picture, `alpha` above 0 | `sink_1` alone over the whole output |
+  | no pad, no picture, or `alpha` 0 | no picture, or `alpha` 0 | no picture for this interval, no error |
+
+  An empty GAP buffer is no picture. A pad with `alpha` 0 is left out before
+  any RGA work: librga takes the blend opacity from `src` and `dst` and ignores
+  the one in `pat`, so a blend would still show the camera. Each output picture
+  decides once which pads it shows. Scheduled `alpha` changes count from that
+  decision, and a write that comes later counts for the next picture. `sink_1`
+  alone is never drawn before `sink_0` was drawn once since the element
+  started, or while `sink_0` is at end of stream, which means Stop. It is one
+  BGRA to NV12 copy in a new buffer, opaque, without the layout or an overlay
+  buffer. It stretches, so upstream must deliver pictures with the shape of the
+  output. A refused copy is an element error and counts in
+  `conversion-dropped-frames`.
+
+  To take a lost camera out, release `sink_0`. A pad that is only unlinked or
+  silent keeps its last picture in the layout. To bring a camera back, set
+  `alpha` to 0 before linking, then write 1.
+
+  The encoder starts over at any change of its input format. So once `sink_0`
+  was drawn, negotiation keeps the output caps as long as downstream takes
+  them. Only the color label can change, and only together with the first
+  picture of the camera it belongs to. The compositor chooses the pictures,
+  sets the label and draws those same pictures in one hold of the parent's
+  lock, so a hide, a release or a flush cannot get in between. Size and rate
+  stay, and a camera of another size is stretched to fill the picture. Turning
+  the switch off brings back the format of `sink_0`.
+
+  While the inset is hidden, `sink_0` goes out in its own memory but with a new
+  header for each step. A repeated picture must not change the time of one that
+  is still queued downstream.
 
   **Output color selection [EXISTS].** `find_best_format` selects `sink_0`'s
   NV12 video info before the parent constructs preferred caps. The generic base

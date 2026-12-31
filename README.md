@@ -325,6 +325,17 @@ comparable to the reverse pairing, with both single-source controls preserved.
 See the [startup repair and bounded hardware receipt](docs/notes/compositor-primary-startup.md)
 for exact bytes, frame counts, regression tests and scope limits.
 
+Set `inset-alone=true` on `rgacompositor` to keep the picture going when the
+main camera is lost. Release `sink_0`, or set its `alpha` to 0, and the next
+picture shows `sink_1` over the whole output. The pair is back with the first
+picture after `sink_0` is visible again. The time steps, the size and the rate
+stay the same. Only the color label follows another camera, with its first
+picture. A pad with `alpha` 0 is never drawn while the switch is on. Give both
+pads pictures with the shape of the output: they are stretched to fill it,
+without bars. The switch is off by default. It is checked with a fake RGA only,
+not yet on a device. See the [rules](docs/agents/frozen-contracts.md) for when
+nothing is drawn.
+
 ## Upstream lineage and credits
 
 This repository descends from the Rockchip plugin code through the JeffyCN,

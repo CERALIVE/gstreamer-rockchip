@@ -29,6 +29,7 @@ share a single availability decision and a single health table:
 | `rgaconvert` | im2d `improcess` | `rgaconvert` |
 | `rgaconvert` fit helpers | im2d `improcess` | `rgaconvert-bar`, `rgaconvert-reduce`, `rgaconvert-rotate-canvas` |
 | `rgacompositor` primary copy/scale | im2d `improcess` | `rgacompositor-copy` |
+| `rgacompositor` lone secondary with `inset-alone` | im2d `improcess` | `rgacompositor-copy` (separate BGRA/NV12 health tuple) |
 | `rgacompositor` secondary BGRA pre-scale, when needed | im2d `improcess` | `rgacompositor-copy` (separate BGRA/BGRA health tuple) |
 | `rgacompositor` secondary blend | geometry-aware im2d `improcess` composite | `rgacompositor` |
 
@@ -873,7 +874,10 @@ would miss frame deadlines silently.
   composite operation. A rejected rectangle or backend failure returns
   `GST_FLOW_NOT_NEGOTIATED`; no environment variable enables a CPU substitute.
 - **Primary only** returns the original `sink_0` buffer by reference when caps
-  match, with zero conversion or composite calls.
+  match, with zero conversion or composite calls. While `inset-alone` is on and
+  the inset is hidden, it returns the same memory in a new header.
+- **Secondary only** draws nothing by default. With `inset-alone=true` it is one
+  BGRA to NV12 `improcess` over the whole output and no composite operation.
 
 ## `mppjpegdec` tries MPP's own post-processor first
 
@@ -924,6 +928,7 @@ submitted, and names why.
 | `rgaconvert` | NV12_10LE40 / P010 | any | im2d | **refused** at caps — 10-bit is out of scope | n/a, by construction |
 | `rgacompositor` | NV12 + BGRA DMA-BUF | NV12 DMA-BUF | im2d | primary copy/scale + optional BGRA pre-scale + three-channel blend | *R0 blend blocked; see board finding above* |
 | `rgacompositor` | NV12 DMA-BUF × 1 | NV12 DMA-BUF | passthrough | matching `sink_0` buffer forwarded by reference | *not yet measured* |
+| `rgacompositor` | BGRA DMA-BUF × 1, `inset-alone=true` | NV12 DMA-BUF | im2d | mapped, whole output | *not yet measured* |
 | `rgacompositor` | system memory / wrong pad-role format | NV12 DMA-BUF | none | **refused** at caps; no CPU path | n/a, by construction |
 | `mpph26xenc` | NV16 | NV12 | legacy blit | mapped | *not yet measured* |
 | `mpph26xenc` | BGR | NV12 | legacy blit | mapped | *not yet measured* |
