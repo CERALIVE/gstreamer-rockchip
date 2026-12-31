@@ -874,7 +874,8 @@ would miss frame deadlines silently.
   composite operation. A rejected rectangle or backend failure returns
   `GST_FLOW_NOT_NEGOTIATED`; no environment variable enables a CPU substitute.
 - **Primary only** returns the original `sink_0` buffer by reference when caps
-  match, with zero conversion or composite calls.
+  match, with zero conversion or composite calls. While `inset-alone` is on and
+  the inset is hidden, it returns the same memory in a new header.
 - **Secondary only** draws nothing by default. With `inset-alone=true` it is one
   BGRA to NV12 `improcess` over the whole output and no composite operation.
 

@@ -248,10 +248,20 @@ The following are compatibility contracts, not cleanup opportunities:
 
   To take a lost camera out, release `sink_0`. A pad that is only unlinked or
   silent keeps its last picture in the layout. To bring a camera back, set
-  `alpha` to 0 before linking, then write 1. Output caps, size included, stay
-  as they are until `sink_0` is drawn again. Only then does the output take a
-  different format, once. The encoder starts over at any change of its input
-  format, so a hidden camera must not cause one.
+  `alpha` to 0 before linking, then write 1.
+
+  The encoder starts over at any change of its input format. So once `sink_0`
+  was drawn, negotiation keeps the output caps as long as downstream takes
+  them. Only the color label can change, and only together with the first
+  picture of the camera it belongs to. The compositor chooses the pictures,
+  sets the label and draws those same pictures in one hold of the parent's
+  lock, so a hide, a release or a flush cannot get in between. Size and rate
+  stay, and a camera of another size is stretched to fill the picture. Turning
+  the switch off brings back the format of `sink_0`.
+
+  While the inset is hidden, `sink_0` goes out in its own memory but with a new
+  header for each step. A repeated picture must not change the time of one that
+  is still queued downstream.
 
   **Output color selection [EXISTS].** `find_best_format` selects `sink_0`'s
   NV12 video info before the parent constructs preferred caps. The generic base

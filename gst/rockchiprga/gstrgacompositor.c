@@ -54,12 +54,11 @@ struct _GstRgaCompositor
   GstVideoInfo overlay_info;
   GstRgaCompositorLayout layout;
   gint inset_alone;             /* atomic */
-  /* Streaming thread only */
-  gboolean selective;           /* inset_alone, as read for this picture */
-  gdouble alpha[2];             /* for this picture, 0 is not drawn */
-  gboolean primary_shown;       /* since the element started */
-  gboolean format_kept;         /* sink_0 may have another format */
-  gboolean follow_primary;      /* sink_0 is about to be drawn */
+  /* From create_output_buffer() to aggregate_frames(). Both run in one hold of
+   * the parent's lock, so this never outlasts a picture. */
+  struct _GstRgaCompositorInput *chosen;
+  /* Set when a picture with sink_0 is done, cleared by stop, by nothing else */
+  gboolean primary_shown;
 };
 
 typedef struct
@@ -91,7 +90,7 @@ typedef struct
   guint zorder;
 } GstRgaCompositorPadConfig;
 
-typedef struct
+typedef struct _GstRgaCompositorInput
 {
   GstRgaCompositorPad *pad;
   GstBuffer *buffer;
@@ -724,16 +723,17 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
   GstVideoFormat base_format = GST_VIDEO_FORMAT_NV12;
   GstMppRgaResult result;
   const gchar *reason = NULL;
+  gboolean selective = self->chosen != NULL;
   guint i;
   GstFlowReturn flow = GST_FLOW_OK;
 
-  gst_rga_compositor_collect_inputs (videoaggregator, inputs);
-  for (i = 0; self->selective && i < 2; i++)
-    if (self->alpha[i] == 0.0)
-      gst_rga_compositor_input_clear (&inputs[i]);
-  if (!inputs[0].buffer && !inputs[1].buffer)
+  if (selective) {
+    memcpy (inputs, self->chosen, sizeof (inputs));
+    g_clear_pointer (&self->chosen, g_free);
+  } else if (gst_rga_compositor_collect_inputs (videoaggregator, inputs) == 0) {
     return GST_FLOW_OK;
-  if (!inputs[0].buffer && self->selective) {
+  }
+  if (!inputs[0].buffer && selective) {
     /* The inset takes the background's place, so one copy fills the output. */
     inputs[0] = inputs[1];
     memset (&inputs[1], 0, sizeof (inputs[1]));
@@ -744,7 +744,9 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
         "sink_0 has no primary frame", FALSE);
     goto out;
   }
-  if (!inputs[1].buffer && output_buffer == inputs[0].buffer)
+  if (!inputs[1].buffer && gst_buffer_n_memory (inputs[0].buffer) > 0 &&
+      gst_buffer_peek_memory (output_buffer, 0) ==
+      gst_buffer_peek_memory (inputs[0].buffer, 0))
     goto out;
 
   g_mutex_lock (&self->lock);
@@ -764,7 +766,8 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
     config->ypos = pad->ypos;
     config->width = pad->width;
     config->height = pad->height;
-    config->alpha = self->selective ? self->alpha[i] : pad->alpha;
+    if (!selective)
+      config->alpha = pad->alpha;
     GST_OBJECT_UNLOCK (pad);
   }
   g_mutex_unlock (&self->lock);
@@ -1063,19 +1066,14 @@ gst_rga_compositor_update_caps (GstVideoAggregator * videoaggregator,
   GstRgaCompositor *self = GST_RGA_COMPOSITOR (videoaggregator);
   GstCaps *updated;
   GstVideoInfo primary_info;
-  gboolean follow = self->follow_primary;
   guint i;
 
-  self->follow_primary = FALSE;
-  if (g_atomic_int_get (&self->inset_alone) && self->primary_shown &&
-      !(follow && gst_rga_compositor_primary_info (self, &primary_info))) {
-    /* Any change makes the encoder start over. Take the format of sink_0 only
-     * when it is drawn, see create_output_buffer. */
+  if (g_atomic_int_get (&self->inset_alone) && self->primary_shown) {
+    /* Negotiation runs apart from the choice of cameras, so it changes nothing
+     * here. See gst_rga_compositor_follow_color(). */
     updated = gst_pad_get_current_caps (GST_AGGREGATOR_SRC_PAD (self));
-    if (updated && gst_caps_is_subset (updated, caps)) {
-      self->format_kept = TRUE;
+    if (updated && gst_caps_is_subset (updated, caps))
       return updated;
-    }
     gst_clear_caps (&updated);
   }
 
@@ -1120,14 +1118,13 @@ gst_rga_compositor_find_best_format (GstVideoAggregator * videoaggregator,
 /* Decides once per output picture which pads it shows. Opacity 0 counts as no
  * picture: librga ignores the opacity of the overlay and would draw it. */
 static guint
-gst_rga_compositor_drop_hidden (GstRgaCompositor * self,
+gst_rga_compositor_drop_hidden (GstVideoAggregator * videoaggregator,
     GstRgaCompositorInput inputs[2])
 {
   GstSegment *segment =
-      &GST_AGGREGATOR_PAD (GST_AGGREGATOR_SRC_PAD (self))->segment;
+      &GST_AGGREGATOR_PAD (GST_AGGREGATOR_SRC_PAD (videoaggregator))->segment;
   GstClockTime time = segment->position;
-  guint count = 0;
-  guint i;
+  guint count = 0, i;
 
   if (time == GST_CLOCK_TIME_NONE || time < segment->start)
     time = segment->start;
@@ -1142,16 +1139,15 @@ gst_rga_compositor_drop_hidden (GstRgaCompositor * self,
     if (inputs[i].pad)
       GST_OBJECT_LOCK (inputs[i].pad);
   for (i = 0; i < 2; i++) {
-    self->alpha[i] = inputs[i].pad ? inputs[i].pad->alpha : 0.0;
-    count += self->alpha[i] > 0.0;
-  }
-  for (i = 0; i < 2; i++)
-    if (inputs[i].pad)
-      GST_OBJECT_UNLOCK (inputs[i].pad);
-
-  for (i = 0; i < 2; i++)
-    if (self->alpha[i] == 0.0)
+    if (!inputs[i].pad)
+      continue;
+    inputs[i].config.alpha = inputs[i].pad->alpha;
+    GST_OBJECT_UNLOCK (inputs[i].pad);
+    if (inputs[i].config.alpha > 0.0)
+      count++;
+    else
       gst_rga_compositor_input_clear (&inputs[i]);
+  }
   return count;
 }
 
@@ -1166,6 +1162,34 @@ gst_rga_compositor_primary_eos (GstRgaCompositor * self)
   return eos;
 }
 
+/* Any change of its input format makes the encoder start over. So another camera
+ * changes the output only here, once it is chosen for the picture being made.
+ * Size and rate stay. */
+static void
+gst_rga_compositor_follow_color (GstVideoAggregator * videoaggregator,
+    const GstVideoInfo * primary)
+{
+  GstPad *srcpad = GST_AGGREGATOR_SRC_PAD (videoaggregator);
+  GstVideoInfo info = videoaggregator->info;
+  GstCaps *caps;
+
+  if (gst_video_colorimetry_is_equal (&info.colorimetry,
+          &primary->colorimetry) && info.chroma_site == primary->chroma_site)
+    return;
+  info.colorimetry = primary->colorimetry;
+  info.chroma_site = primary->chroma_site;
+  caps = gst_video_info_to_caps (&info);
+  gst_caps_set_features_simple (caps,
+      gst_caps_features_new (GST_CAPS_FEATURE_MEMORY_DMABUF, NULL));
+  if (gst_pad_peer_query_accept_caps (srcpad, caps)) {
+    GST_OBJECT_LOCK (videoaggregator);
+    videoaggregator->info = info;
+    GST_OBJECT_UNLOCK (videoaggregator);
+    gst_aggregator_set_src_caps (GST_AGGREGATOR (videoaggregator), caps);
+  }
+  gst_caps_unref (caps);
+}
+
 static GstFlowReturn
 gst_rga_compositor_create_output_buffer (GstVideoAggregator * videoaggregator,
     GstBuffer ** output_buffer)
@@ -1174,12 +1198,13 @@ gst_rga_compositor_create_output_buffer (GstVideoAggregator * videoaggregator,
   GstRgaCompositorInput inputs[2] = { {0,}, {0,} };
   GstRgaCompositorFrame frame;
   const gchar *reason = NULL;
-  guint count;
+  gboolean selective = g_atomic_int_get (&self->inset_alone);
+  GstFlowReturn flow = GST_FLOW_OK;
+  guint sending, count;
 
-  count = gst_rga_compositor_collect_inputs (videoaggregator, inputs);
-  self->selective = g_atomic_int_get (&self->inset_alone);
-  if (self->selective) {
-    count = gst_rga_compositor_drop_hidden (self, inputs);
+  sending = count = gst_rga_compositor_collect_inputs (videoaggregator, inputs);
+  if (selective) {
+    count = gst_rga_compositor_drop_hidden (videoaggregator, inputs);
     if (!inputs[0].buffer && inputs[1].buffer && self->primary_shown &&
         !gst_rga_compositor_primary_eos (self))
       goto allocate;
@@ -1194,22 +1219,13 @@ gst_rga_compositor_create_output_buffer (GstVideoAggregator * videoaggregator,
     gst_rga_compositor_input_clear (&inputs[1]);
     return GST_FLOW_OK;
   }
-  if (count == 1 || self->format_kept) {
+  if (count == 1 || selective) {
     GST_OBJECT_LOCK (inputs[0].pad);
     inputs[0].info = inputs[0].pad->parent.info;
     GST_OBJECT_UNLOCK (inputs[0].pad);
   }
-  if (self->format_kept) {
-    /* Ask once: downstream can insist on a format that differs from sink_0. */
-    self->format_kept = FALSE;
-    if (!gst_video_info_is_equal (&inputs[0].info, &videoaggregator->info)) {
-      self->follow_primary = TRUE;
-      gst_pad_mark_reconfigure (GST_AGGREGATOR_SRC_PAD (self));
-      gst_rga_compositor_input_clear (&inputs[0]);
-      gst_rga_compositor_input_clear (&inputs[1]);
-      return GST_AGGREGATOR_FLOW_NEED_DATA;
-    }
-  }
+  if (selective)
+    gst_rga_compositor_follow_color (videoaggregator, &inputs[0].info);
   if (count == 1 && inputs[0].index == 0 &&
       inputs[0].info.finfo && videoaggregator->info.finfo &&
       GST_VIDEO_INFO_FORMAT (&inputs[0].info) == GST_VIDEO_FORMAT_NV12 &&
@@ -1220,18 +1236,31 @@ gst_rga_compositor_create_output_buffer (GstVideoAggregator * videoaggregator,
       GST_VIDEO_INFO_HEIGHT (&videoaggregator->info) &&
       gst_rga_compositor_frame_from_buffer (inputs[0].buffer,
           &inputs[0].info, GST_VIDEO_FORMAT_NV12, &frame, &reason)) {
-    *output_buffer = inputs[0].buffer;
-    inputs[0].buffer = NULL;
-    gst_rga_compositor_input_clear (&inputs[0]);
-    return GST_FLOW_OK;
+    if (count == sending) {
+      *output_buffer = gst_buffer_ref (inputs[0].buffer);
+    } else {
+      /* The parent writes the time into the header. If sink_0 repeats while the
+       * hidden inset goes on, downstream may still hold the last one. */
+      *output_buffer = gst_buffer_copy_region (inputs[0].buffer,
+          GST_BUFFER_COPY_META | GST_BUFFER_COPY_MEMORY, 0, -1);
+      gst_buffer_add_parent_buffer_meta (*output_buffer, inputs[0].buffer);
+    }
+    goto done;
   }
 
 allocate:
-  gst_rga_compositor_input_clear (&inputs[0]);
-  gst_rga_compositor_input_clear (&inputs[1]);
-  return GST_VIDEO_AGGREGATOR_CLASS
+  flow = GST_VIDEO_AGGREGATOR_CLASS
       (gst_rga_compositor_parent_class)->create_output_buffer
       (videoaggregator, output_buffer);
+done:
+  if (selective && flow == GST_FLOW_OK && *output_buffer) {
+    /* A flush can empty a pad without the parent's lock. */
+    self->chosen = g_memdup2 (inputs, sizeof (inputs));
+    return flow;
+  }
+  gst_rga_compositor_input_clear (&inputs[0]);
+  gst_rga_compositor_input_clear (&inputs[1]);
+  return flow;
 }
 
 static GstPad *
@@ -1362,6 +1391,8 @@ gst_rga_compositor_set_property (GObject * object, guint prop_id,
       break;
     case PROP_INSET_ALONE:
       g_atomic_int_set (&self->inset_alone, g_value_get_boolean (value));
+      /* Off, the output takes the format of sink_0 again. */
+      gst_pad_mark_reconfigure (GST_AGGREGATOR_SRC_PAD (self));
       break;
     default:
       g_mutex_unlock (&self->lock);
@@ -1497,7 +1528,7 @@ gst_rga_compositor_stop (GstAggregator * aggregator)
   gboolean result = GST_AGGREGATOR_CLASS
       (gst_rga_compositor_parent_class)->stop (aggregator);
 
-  self->primary_shown = self->format_kept = FALSE;
+  self->primary_shown = FALSE;
   gst_rga_compositor_clear_overlay_pool (self);
   return result;
 }
