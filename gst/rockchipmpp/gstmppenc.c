@@ -103,6 +103,11 @@ G_DEFINE_ABSTRACT_TYPE (GstMppEnc, gst_mpp_enc, GST_TYPE_VIDEO_ENCODER);
 #define MPP_ENC_RESTART_BUDGET 3
 #define MPP_ENC_RESTART_WINDOW_US (10 * G_USEC_PER_SEC)
 
+#define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
+#define MPP_ENC_LIVE_NO_PROGRESS_US (2 * G_USEC_PER_SEC)
+/* A control call gets this long even late in a silent stretch. */
+#define MPP_ENC_CONTROL_MIN_US (1 * G_USEC_PER_SEC)
+
 /* Input isn't ARM AFBC by default */
 static GstVideoFormat DEFAULT_PROP_ARM_AFBC = FALSE;
 
@@ -842,6 +847,85 @@ gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
         (guint) gst_mpp_enc_scale_bitrate (bps, 17, 16);
 }
 
+typedef struct
+{
+  GstMppEnc *self;
+  GMutex mutex;
+  GCond cond;
+  gint64 deadline;
+  gboolean returned;
+} GstMppEncControlWatch;
+
+/* Must not take the stream lock or the encoder mutex: the stuck caller may
+ * hold both. */
+static gpointer
+gst_mpp_enc_watch_control (gpointer data)
+{
+  GstMppEncControlWatch *watch = data;
+  gboolean stuck;
+
+  g_mutex_lock (&watch->mutex);
+  while (!watch->returned &&
+      g_cond_wait_until (&watch->cond, &watch->mutex, watch->deadline));
+  stuck = !watch->returned;
+  g_mutex_unlock (&watch->mutex);
+
+  if (stuck)
+    GST_ELEMENT_ERROR (watch->self, STREAM, ENCODE,
+        ("encoder returned nothing for 2 s"),
+        ("a control call has not returned, %d pictures pending",
+            GST_MPP_ENC_PENDING (watch->self)));
+  return GINT_TO_POINTER (stuck);
+}
+
+/*
+ * MPP hands a live control to its encoder thread and waits without a limit.
+ * The caller holds the stream lock, so when that thread is stuck the output
+ * loop cannot report the stall. Watch the call from a second thread instead.
+ *
+ * The watch lives in this frame, which a stuck call keeps valid, and the caller
+ * keeps the element alive. If the call never returns, the thread has already
+ * posted its one error and exited.
+ */
+static MPP_RET
+gst_mpp_enc_control (GstMppEnc * self, MpiCmd cmd, MppParam param)
+{
+  GstMppEncControlWatch watch = { 0, };
+  gint64 now = g_get_monotonic_time ();
+  GThread *thread;
+  MPP_RET ret;
+
+  /* One failure gives one error. A context restart is not watched. */
+  if (self->task_ret != GST_FLOW_OK || self->restarting)
+    return self->mpi->control (self->mpp_ctx, cmd, param);
+
+  /* The held stream lock keeps last_progress still. It is stale when idle. */
+  watch.self = self;
+  watch.deadline = MAX (now + MPP_ENC_CONTROL_MIN_US,
+      (GST_MPP_ENC_PENDING (self) ? self->last_progress : now) +
+      MPP_ENC_LIVE_NO_PROGRESS_US);
+  g_mutex_init (&watch.mutex);
+  g_cond_init (&watch.cond);
+  thread = g_thread_try_new ("mpp-enc-watch", gst_mpp_enc_watch_control,
+      &watch, NULL);
+  if (!thread)
+    GST_WARNING_OBJECT (self, "cannot watch an MPP control call");
+
+  ret = self->mpi->control (self->mpp_ctx, cmd, param);
+
+  if (thread) {
+    g_mutex_lock (&watch.mutex);
+    watch.returned = TRUE;
+    g_cond_signal (&watch.cond);
+    g_mutex_unlock (&watch.mutex);
+    if (g_thread_join (thread))
+      g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
+  }
+  g_cond_clear (&watch.cond);
+  g_mutex_clear (&watch.mutex);
+  return ret;
+}
+
 /*
  * Build and apply the temporal-SVC reference structure for
  * num_temporal_layers (2/3/4 -> tsvc2/3/4). Frames in higher temporal
@@ -864,7 +948,7 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
 
   if (num_temporal_layers < 2) {
     /* NULL ref cfg restores MPP's default (flat IPPP) references. */
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, NULL)) {
+    if (gst_mpp_enc_control (self, MPP_ENC_SET_REF_CFG, NULL)) {
       GST_ERROR_OBJECT (self, "failed to reset reference cfg");
       return FALSE;
     }
@@ -966,7 +1050,7 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
     return FALSE;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, self->ref_cfg)) {
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_REF_CFG, self->ref_cfg)) {
     GST_ERROR_OBJECT (self, "failed to set temporal-layer ref cfg");
     return FALSE;
   }
@@ -1001,7 +1085,7 @@ gst_mpp_enc_rc_fps (gint * num, gint * den)
 static gboolean
 gst_mpp_enc_commit_settings (GstMppEnc * self)
 {
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg))
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_CFG, self->mpp_cfg))
     return FALSE;
 
   gst_clear_structure (&self->applied_settings);
@@ -1192,13 +1276,12 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     goto retry;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_SEI_CFG,
-          &properties.sei_mode)) {
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_SEI_CFG, &properties.sei_mode)) {
     GST_WARNING_OBJECT (self, "failed to set sei mode");
     goto retry;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_HEADER_MODE,
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_HEADER_MODE,
           &properties.header_mode)) {
     GST_WARNING_OBJECT (self, "failed to set header mode");
     goto retry;
@@ -1262,9 +1345,6 @@ gst_mpp_enc_set_src_caps (GstVideoEncoder * encoder, GstCaps * caps)
 
 static gboolean gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder);
 static gboolean gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder);
-
-#define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
-#define MPP_ENC_LIVE_NO_PROGRESS_US (2 * G_USEC_PER_SEC)
 
 static gboolean
 gst_mpp_enc_configure_context (GstMppEnc * self)
@@ -2405,10 +2485,17 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   if (keyframe) {
     GST_INFO_OBJECT (self, "forcing keyframe");
 
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_IDR_FRAME, NULL))
+    if (gst_mpp_enc_control (self, MPP_ENC_SET_IDR_FRAME, NULL))
       GST_WARNING_OBJECT (self, "failed to set keyframe request");
     else
       g_atomic_int_set (&self->force_idr_pending, FALSE);
+
+    /* The stall is already on the bus. Another MPP failure must not follow. */
+    if (self->task_ret != GST_FLOW_OK) {
+      gst_video_codec_frame_unref (frame);
+      mpp_frame_deinit (&mframe);
+      return FALSE;
+    }
   }
 
   /* HACK: Get the converted input buffer from frame->output_buffer */
