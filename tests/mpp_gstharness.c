@@ -382,7 +382,7 @@ static void check_rc_drop_is_not_pushed(gboolean zero_copy_pkt) {
 
   GstHarness *h = gst_harness_new("mpph264enc");
   fail_unless(h != NULL);
-  g_object_set(h->element, "bitrate", 500, "rc-mode", 1, "zero-copy-pkt",
+  g_object_set(h->element, "bitrate", 500, "rc-mode", 1, "drop-mode", 1, "zero-copy-pkt",
                zero_copy_pkt, NULL);
   GstBus *bus = gst_bus_new();
   gst_element_set_bus(h->element, bus);

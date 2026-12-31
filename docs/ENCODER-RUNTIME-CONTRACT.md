@@ -282,7 +282,9 @@ allowed in any ten-second window. A fourth failure posts
 read-only `encoder-restarts` property reports successful restarts over the
 element lifetime.
 
-### Hardware-error propagation gap [PARTIAL]
+In H.264 and H.265 mock tests, an empty packet triggered one restart and a key picture unless rate control allowed drops.
+
+### Hardware-error propagation gap [PARTIAL, historical baseline]
 
 **The bounded restart exists, but real hardware task failures cannot trigger it
 through the pinned library's configured async APIs.** This is a production

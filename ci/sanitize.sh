@@ -8,7 +8,7 @@ set -euo pipefail
 run_sanitized_test() {
   local mode=$1 name=$2 limit=$3 inventory group selected log executed
   local key=harness sanitizer=TSan
-  local suite=rockchipmpp source=mpp_gstharness section=caps minimum=44 count=2
+  local suite=rockchipmpp source=mpp_gstharness section=caps minimum=44 count=3
   local loop='' label=GstHarness
   shift 3
   local -a run=(timeout --kill-after=5 "$limit" "$@")
@@ -37,7 +37,7 @@ run_sanitized_test() {
     suite=rgaconvert source=rgaconvert section=element minimum=164 count=3 label=rgaconvert
     loop=test_error_fence_reclaims_quarantine_without_early_release
   elif [[ $mode == tsan && $name == 'rockchipmpp enc-stall' ]]; then
-    key=enc-stall suite=enc-stall source=enc-stall section=progress minimum=6 label=enc-stall
+    key=enc-stall suite=enc-stall source=enc-stall section=progress minimum=6 label=enc-stall count=2
   elif [[ $mode != tsan || $name != 'rockchipmpp GstHarness factories and caps' ]]; then
     "${run[@]}"
     return
@@ -71,8 +71,8 @@ run_sanitized_test() {
       if .[2] != "test_idle_then_temporary_silence" or .[3] != "test_slow_peer_is_not_chip_silence"
       then error("unexpected enc-stall split boundary")
       else [.[:3], .[3:]] end
-    # Keep the slower encoder lifecycle and drain cases in a 20-case tail.
-    else [.[:32], .[32:]] end |
+    # Separate the slower encoder lifecycle cases from reset and EOS waits.
+    else [.[:24], .[24:40], .[40:]] end |
     if add == $names then . else error("incomplete or reordered partition") end
   ' "$key.list") || exit 1
 

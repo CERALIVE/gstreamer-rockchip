@@ -105,6 +105,7 @@ G_DEFINE_ABSTRACT_TYPE (GstMppEnc, gst_mpp_enc, GST_TYPE_VIDEO_ENCODER);
 
 #define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
 #define MPP_ENC_LIVE_NO_PROGRESS_US (2 * G_USEC_PER_SEC)
+#define MPP_ENC_SUBMIT_PAUSE_US (40 * G_TIME_SPAN_MILLISECOND)
 /* A control call gets this long even late in a silent stretch. */
 #define MPP_ENC_CONTROL_MIN_US (1 * G_USEC_PER_SEC)
 
@@ -1295,6 +1296,10 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
   self->applied_header = properties.header_mode;
   self->applied_sei = properties.sei_mode;
   self->applied_layers = properties.num_temporal_layers;
+  self->applied_may_drop = properties.drop_mode != 0 ||
+      properties.super_mode == MPP_ENC_RC_SUPER_FRM_DROP ||
+      (properties.fps_out > 0 &&
+      (gint64) properties.fps_out * properties.fps_d < properties.fps_n);
   if (applied)
     *applied = TRUE;
   if (properties.fps_out > 0)
@@ -2476,6 +2481,15 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   if (!self->frames)
     return FALSE;
 
+  /* Give a late packet a chance to report failure before feeding MPP
+   * another picture. Never wait for output if nothing was submitted. */
+  if (!GST_MPP_ENC_FLUSHING (encoder) &&
+      (self->mpp_type == MPP_VIDEO_CodingAVC ||
+          self->mpp_type == MPP_VIDEO_CodingHEVC) &&
+      g_get_monotonic_time () - self->last_progress > MPP_ENC_SUBMIT_PAUSE_US &&
+      GST_MPP_ENC_PENDING (encoder) > (gint) g_list_length (self->frames))
+    return FALSE;
+
   if (mpp_frame_init (&mframe))
     return FALSE;
 
@@ -2511,6 +2525,9 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   mbuf = gst_mpp_mpp_buffer_from_gst_memory (mem);
   mpp_frame_set_buffer (mframe, mbuf);
 
+  /* Properties may change again before this picture comes back. */
+  gst_video_codec_frame_set_user_data (frame,
+      GINT_TO_POINTER (self->applied_may_drop), NULL);
   gst_video_codec_frame_unref (frame);
 
   ret = self->mpi->encode_put_frame (self->mpp_ctx, mframe);
@@ -2540,6 +2557,7 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   RK_S32 output_intra;
   gint pkt_size;
   gboolean zero_copy_pkt;
+  gboolean failed = FALSE;
   MPP_RET ret;
 
   GST_MPP_ENC_PROP_LOCK (encoder);
@@ -2579,15 +2597,16 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
     goto drop;
 
   pkt_size = mpp_packet_get_length (mpkt);
+  /* An encode failure and a deliberate drop both return zero bytes. */
+  if (pkt_size == 0) {
+    failed = (self->mpp_type == MPP_VIDEO_CodingAVC ||
+        self->mpp_type == MPP_VIDEO_CodingHEVC) &&
+        !gst_video_codec_frame_get_user_data (frame);
+    goto drop;
+  }
   mbuf = mpp_packet_get_buffer (mpkt);
-  if (!mbuf)
+  if (!mbuf || pkt_size < 0)
     goto error;
-
-  /* An MPP rate-controller drop still returns a packet, with its buffer
-   * attached and zero length. Wrapping that in a GstBuffer feeds an empty
-   * access unit to the muxer instead of reporting the frame as dropped. */
-  if (pkt_size <= 0)
-    goto rc_drop;
 
   if (zero_copy_pkt) {
     buffer = gst_buffer_new ();
@@ -2641,12 +2660,16 @@ out:
   /* finish_frame may have blocked in the downstream peer. */
   self->last_progress = g_get_monotonic_time ();
   mpp_packet_deinit (&mpkt);
+  if (failed && gst_mpp_enc_check_input (encoder) == GST_FLOW_OK) {
+    if (gst_mpp_enc_handle_runtime_error (encoder, "empty packet",
+            MPP_ERR_VPUHW))
+      g_atomic_int_set (&self->force_idr_pending, TRUE);
+    return FALSE;
+  }
   return TRUE;
 error:
   GST_WARNING_OBJECT (self, "can't process this frame");
   goto drop;
-rc_drop:
-  GST_DEBUG_OBJECT (self, "rate controller dropped this frame");
 drop:
   GST_DEBUG_OBJECT (self, "drop frame");
   gst_buffer_replace (&frame->output_buffer, NULL);

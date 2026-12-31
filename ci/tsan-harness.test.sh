@@ -125,13 +125,13 @@ if [[ ${1:-} == fixture ]]; then
   [[ -n ${GST_CHECKS:-} ]] || { echo 'unsplit harness' >&2; exit 124; }
   printf '%s\n' "$GST_CHECKS" >> dispatched
   IFS=, read -ra names <<< "$GST_CHECKS"
-  if [[ ${names[0]} == test_33 ]]; then
+  if [[ ${names[0]} == test_41 ]]; then
     case "$fault" in
       missing) unset 'names[-1]' ;;
       overlap) names[0]=test_1 ;;
-      repeated) names[0]=test_34 ;;
-      reordered) names[0]=test_34; names[1]=test_33 ;;
-      bad_record) names[0]='test_33:unexpected' ;;
+      repeated) names[0]=test_42 ;;
+      reordered) names[0]=test_42; names[1]=test_41 ;;
+      bad_record) names[0]='test_41:unexpected' ;;
       no_log) exit 0 ;;
       empty_log) : > "$CK_LOG_FILE_NAME"; exit 0 ;;
       timeout) exec tail -f /dev/null ;;
@@ -208,9 +208,11 @@ check complete 0
 check current 0
 {
   printf 'test_1'
-  printf ',test_%s' {2..32}
-  printf '\ntest_33'
-  printf ',test_%s' {34..45}
+  printf ',test_%s' {2..24}
+  printf '\ntest_25'
+  printf ',test_%s' {26..40}
+  printf '\ntest_41'
+  printf ',test_%s' {42..45}
 } > expected
 { cat expected; printf '\n'; } | diff -u - complete/dispatched
 { cat expected; printf ',test_%s' {46..52}; printf '\n'; } | diff -u - current/dispatched

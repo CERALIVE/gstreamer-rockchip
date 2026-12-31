@@ -603,6 +603,64 @@ GST_START_TEST(test_failed_poll_restart) { failed_restart(TRUE, FALSE); } GST_EN
 GST_START_TEST(test_rejected_reference_restore) { failed_restart(FALSE, TRUE); } GST_END_TEST
 
 extern unsigned mpp_mock_enc_queued_packets(void);
+extern void mpp_mock_enc_set_packet_length(unsigned ordinal, size_t length);
+extern void mpp_mock_enc_release_packets(unsigned count);
+
+static void check_empty_packet(const char *factory, const char *policy, int value) {
+  gboolean may_drop = value != 0;
+  mpp_mock_reset();
+  mpp_mock_enc_set_packet_length(1, 0);
+  GstHarness *h = enc_test_harness(factory,
+      "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  g_object_set(h->element, policy, value, NULL);
+  fail_unless_equals_int(enc_test_push(h, 0, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 1));
+  unsigned creates = mpp_mock_enc_create_calls();
+  unsigned destroys = mpp_mock_enc_destroy_calls();
+  gst_harness_set_drop_buffers(h, FALSE);
+
+  mpp_mock_enc_arm_reset_drain();
+  fail_unless_equals_int(enc_test_push(h, 1, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_queued_packets, 2));
+  /* A new request cannot change why the submitted picture came back empty. */
+  g_object_set(h->element, policy, !value, NULL);
+  GstMppEnc *enc = (GstMppEnc *)h->element;
+  GST_VIDEO_ENCODER_STREAM_LOCK(enc);
+  enc->last_progress -= 50 * G_TIME_SPAN_MILLISECOND;
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(enc);
+  fail_unless_equals_int(enc_test_push(h, 2, 30), GST_FLOW_OK);
+  mpp_mock_enc_release_packets(3);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, 3));
+
+  guint64 restarts;
+  g_object_get(h->element, "encoder-restarts", &restarts, NULL);
+  fail_unless_equals_uint64(restarts, may_drop ? 0 : 1);
+  fail_unless_equals_int(mpp_mock_enc_create_calls(), creates + !may_drop);
+  fail_unless_equals_int(mpp_mock_enc_destroy_calls(), destroys + !may_drop);
+  fail_unless_equals_int(gst_harness_buffers_in_queue(h), 1);
+  GstBuffer *out = gst_harness_try_pull(h);
+  fail_unless(out && gst_buffer_get_size(out));
+  fail_unless_equals_uint64(GST_BUFFER_PTS(out), 2 * GST_SECOND / 30);
+  fail_unless_equals_int(GST_BUFFER_FLAG_IS_SET(out, GST_BUFFER_FLAG_DELTA_UNIT),
+                         may_drop);
+  gst_buffer_unref(out);
+  gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_empty_packet_restarts_with_key_picture) {
+  check_empty_packet("mpph264enc", "drop-mode", 0);
+  check_empty_packet("mpph265enc", "drop-mode", 0);
+}
+GST_END_TEST
+
+GST_START_TEST(test_rate_control_drop_keeps_context) {
+  check_empty_packet("mpph264enc", "drop-mode", 1);
+  check_empty_packet("mpph265enc", "drop-mode", 2);
+  check_empty_packet("mpph264enc", "super-mode", MPP_ENC_RC_SUPER_FRM_DROP);
+  check_empty_packet("mpph265enc", "fps-out", 15);
+}
+GST_END_TEST
+
 extern unsigned mpp_mock_enc_ref_cfg_calls(void);
 extern unsigned mpp_mock_enc_ref_cfg_resets(void);
 
@@ -712,6 +770,8 @@ static Suite *enc_restart_suite(void) {
   tcase_add_test(test_case,
                  test_get_packet_error_restarts_but_timeout_does_not);
   tcase_add_test(test_case, test_restart_restores_settings);
+  tcase_add_test(test_case, test_empty_packet_restarts_with_key_picture);
+  tcase_add_test(test_case, test_rate_control_drop_keeps_context);
   tcase_add_test(test_case, test_failed_send_restart);
   tcase_add_test(test_case, test_failed_poll_restart);
   tcase_add_test(test_case, test_rejected_reference_restore);
