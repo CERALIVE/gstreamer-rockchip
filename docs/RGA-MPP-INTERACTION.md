@@ -115,6 +115,13 @@ three d5 fit cells.
 
 ## Compositor pattern contract
 
+In 1.15.0 the compositor reads the blend order while it holds the pad list
+lock. Removing the inset does not require the layout lock. Separate position
+and size changes can still show an intermediate layout. Host tests moved
+and removed the inset during rendering. For opacity 0, 128/255 and 1, they
+checked for 0, 128 and 255 on the blend destination. They
+did not check pixels on a board.
+
 [EXISTS] `pat` is the second input image (hardware `src1`), and `prect` selects
 its source crop; it is not a destination canvas or an instruction to scale that
 image into `drect`. Larger backing storage is legal, but its **active crop** must
@@ -709,6 +716,11 @@ must track the kernel, not diverge from it.
 
 ## Where librga meets MPP's allocation contract
 
+With RGA enabled, the MPP converter warns once per process if a mapped
+input address in system memory is not aligned to 16 bytes. It passes the
+same address to RGA. The host test checked one warning in ten conversions
+and none for aligned memory or DMA-BUF. It did not check image quality.
+
 RGA never allocates the frames it operates on. Every conversion in this tree is
 "MPP (or a dma-heap pool) owns the buffer, RGA borrows its file descriptor for
 the duration of one job". Four consequences follow, and each is enforced rather
@@ -745,6 +757,12 @@ descriptor carrying neither an fd nor a virtual address is rejected. A rotation
 that is not 0/90/180/270 is a layout rejection, not a silent no-rotation.
 
 ### Compressed and offset MPP output never reaches RGA
+
+`mppvideodec` leaves compression off by default. With `fbc=true`, it
+requests AFBC only for direct output. Rotation, scaling, cropping or a
+format conversion need linear pictures. Host tests checked that disabling
+packed 10-bit output selects linear NV12 and that switching to monochrome
+clears an earlier AFBC request.
 
 The decoder refuses to hand RGA an AFBC or RFBC frame, or one carrying a non-zero
 MPP `offset_x`/`offset_y` (`gst_mpp_dec_get_gst_buffer()`). Those are recorded as
@@ -833,6 +851,11 @@ returning exactly one hit is a standing invariant.
 
 ### `mppvideodec` / `mppjpegdec` — the decoder never retries on the CPU
 
+`mppvideodec` checks whether it still needs conversion after a size change.
+In the host test a 1080p source switched to 720p and back with output fixed
+at 1080p. Only the middle picture needed scaling. The test checked which
+path ran, not the scaled pixels.
+
 The decoder has **no CPU-copy path at all**, and `GST_MPP_ALLOW_CPU_COPY` does
 not reach it. In `gst_mpp_dec_get_gst_buffer()`, if conversion is required and
 the RGA attempt does not return `GST_MPP_RGA_SUCCESS`, the decoder:
@@ -880,6 +903,15 @@ would miss frame deadlines silently.
   BGRA to NV12 `improcess` over the whole output and no composite operation.
 
 ## `mppjpegdec` tries MPP's own post-processor first
+
+At end of stream the last MJPEG picture can still occupy the input slot
+needed for the end marker. The decoder reports one error before reset
+after two seconds without output progress. Getting the slot does not
+restart the timer. A flush cancels the wait.
+
+The decoder checks again on each format change. With output fixed at 720p,
+the host test switched from 720p to 1080p and back. Only the middle picture
+needed scaling. The test checked NV12 and NV16 output, not pixel quality.
 
 MJPEG decode does **not** reach for RGA first. `gst_mpp_jpeg_dec_set_format()`
 prefers MPP's internal post-processor, and only what the PP cannot do falls

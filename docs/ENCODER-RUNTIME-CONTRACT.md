@@ -1,5 +1,31 @@
 # Encoder runtime contract
 
+## Rate control and settings in 1.15.0 [EXISTS, host tests]
+
+The encoder gives MPP a smaller fraction for rate control when the original
+one could overflow its bitrate calculation. For example, MPP gets `1978/33`
+while the stream still reports `60000/1001`. A live bitrate change keeps
+that fraction. At a 100 Mbps target, the encoder limits the peak sent to
+MPP to 104,857,599 bits per second. Reading `bitrate-max` still returns
+the requested value.
+
+Each encoder tries `tune:anti_flicker_str` first. If MPP refuses it, the
+encoder tries `tune:atf_str` and remembers which name worked. If neither
+works, setup fails. `enc-framerate` checks the settings and stream caps,
+not the bitrate delivered by a board.
+
+## Profiles and levels in 1.15.0 [EXISTS, host tests]
+
+H.264 reports `main` and `high` in caps. Setting `profile=baseline`
+reports `constrained-baseline`. Level 4 remains the default. With
+`level=auto`, the encoder selects the lowest level that fits the format.
+A bitrate increase can raise it. A decrease does not lower it until the
+format changes.
+
+Both encoders check coded width and height separately. H.265 counts
+padding in the picture size. In the host tests, the first resized H.264
+and H.265 pictures already used the new level.
+
 ## Replacement encoder context [EXISTS, host regression]
 
 The restart path reads defaults from the new context and writes the last
@@ -50,6 +76,8 @@ a stuck call yet.
 Final reset closes input until the next successful start. Late caps and flush
 completion cannot reopen the output task while the pads are still active.
 
+The decoder can accept input before the flush callback runs; code inspection, not a host test, suggests that changed caps or a flush can also clear its flushing flag during teardown, before the pads deactivate and stop completes.
+
 ## Stride changes [EXISTS, host regression]
 
 An imported picture with a new stride drains queued and submitted pictures
@@ -85,8 +113,11 @@ but if no picture remains outstanding the next segment can accept input.
 
 ## EOS drain admission [EXISTS — host regression]
 
-At end of stream or a format change, the encoder waits up to two seconds
-for the next packet. Each packet renews the wait. If no packet arrives,
+At end of stream or a format change, the encoder tries to send the last
+queued picture. It waits up to two seconds for output only if MPP has
+accepted a picture that has not come back. If MPP refused all remaining
+input, the drain fails without that wait. Each packet renews the wait.
+If no packet arrives for an accepted picture,
 the encoder posts an encode error before calling MPP reset, which can
 itself block. A flush cancels the wait without reporting a stall.
 `enc-stall` checks that an 80 ms delay keeps the last picture and that
@@ -282,7 +313,12 @@ allowed in any ten-second window. A fourth failure posts
 read-only `encoder-restarts` property reports successful restarts over the
 element lifetime.
 
-In H.264 and H.265 mock tests, an empty packet triggered one restart and a key picture unless rate control allowed drops.
+During live H.264 or H.265 encoding, an empty packet triggers a restart
+attempt only if drops were disabled when the encoder submitted that picture.
+Later changes to those settings do not affect the decision. An empty packet
+does not trigger a restart during a flush, a format change or an end-of-stream
+drain. Only after a successful restart does the encoder request a key picture
+on the next input.
 
 **With H.264 at 30 to 60 fps, MPP often still crashes after a failed picture.**
 By the time the failure is reported, MPP already holds the next pictures, and the
@@ -316,10 +352,10 @@ not from this PTS.
 
 ### Hardware-error propagation gap [PARTIAL, historical baseline]
 
-**The bounded restart exists, but real hardware task failures cannot trigger it
-through the pinned library's configured async APIs.** This is a production
-recovery/observability gap, not just a test-harness limitation. No propagation
-fix or libmpp-pin change is implemented by the test-only interposer.
+In the older builds below, neither the return codes nor an empty packet
+triggered a restart on a hardware task failure. In 1.15.0 an empty packet
+can trigger recovery during live encoding, but it still does not identify
+the cause.
 
 Verified against installed `.4` source
 `f8960191ea14360347ceb9b96b6dce72f26b743d` and main
@@ -337,7 +373,7 @@ cross-layer link:
   the plugin restart on this valid initialized path.
 - [`mpp/codec/mpp_enc_impl.cpp:3258–3314`](https://github.com/tsukumijima/mpp-rockchip/blob/194af181db3a02a095c01db84e176d972e19b216/mpp/codec/mpp_enc_impl.cpp#L3258-L3314):
   a worker failure forces a future IDR and queues a zero-length packet. Get
-  returns OK for that packet; plugin `2260–2269,2324–2329` drops it as though it
+  returns OK for that packet; the older plugin dropped it as though it
   were a rate-control drop. An empty packet does not uniquely identify a fault.
 - [`hal_h265e_vepu580.c:3306–3319`](https://github.com/tsukumijima/mpp-rockchip/blob/194af181db3a02a095c01db84e176d972e19b216/mpp/hal/rkenc/h265e/hal_h265e_vepu580.c#L3306-L3319):
   H.265's non-split path overwrites the poll return with hardware-status checking,

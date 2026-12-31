@@ -21,6 +21,9 @@ earlier sources are:
 | kelvinlawson `44578bd` | Adapted into codec-aware no-output decoder accounting; broad size/PTS heuristics were rejected in review. |
 | JeffyCN `31ee8bd` | `SKIP-ALREADY-PRESENT`; stride semantics remain board-gated. |
 | radxa-pkg `3ccc1e3` | Rejected: packaging wrapper for already-present `31ee8bd`, no source delta. |
+| 03vmate `ecb4bc17447c1a6694ee16ee74eae36fbf546642` | Adapted the 64-bit DRM modifier mask for `rkximagesink` and checked the index before shifting. |
+| vibenomics (Thane Morgan) `6bf987211b8b189b987441f4da4f4db996ea1145` | Adapted the decoder drop reasons and counters, not the display changes. |
+| deviceio (Thomas Weustenfeld) `a6fd41a1f8c7137126c1858ca0147f3c1a01c451` | Adapted the H.265 level checks for padded size, width and height. |
 
 See the [fix audit](../fix-audit.md) for earlier tests and review evidence.
 
@@ -49,16 +52,16 @@ the reasons below refer to earlier CERALIVE work unless otherwise noted.
 | `666203a8a847` | JeffyCN | Query MPP for JPEG buffer size | NO | Unchecked query results can fall below the required output size. |
 | `1c4afb339478` | JeffyCN | Stretch X output when aspect preservation is off | NO | Uses the wrong variable. Use the corrected result below. |
 | `dcbcd6454ef8` | JeffyCN | Free copied video packets after submission | NO | Checking ownership after transfer can read a recycled JPEG packet. |
-| `8e54070a83a2` | JeffyCN | Correct the X sink aspect check | TAKE | Use the corrected pair of lines so disabling aspect preservation fills the rectangle. |
+| `8e54070a83a2e2ee8a940fc334c109096f70d586` | JeffyCN (Jeffy Chen) | Correct the X sink aspect check | TAKE | Use the corrected pair of lines so disabling aspect preservation fills the rectangle. |
 | `973fd0e6815d` | JeffyCN | Free parent memory before clearing buffer groups | NO | Picked then reverted. Review disproved the assumed release order. |
 | `5f45bd4c3868` | JeffyCN | Capture packet ownership before send and clear cached frames | NO | Already adapted for our decoder callbacks and reset path. |
 | `c5601186c8c0` | JeffyCN | Poll leftover encoder packets after reset | NO | Our earlier adaptation also waits through temporary gaps. |
 | `1e3ae40ac2bd` | JeffyCN | Reset JPEG without sending end of stream on cancellation | NO | Our reset already runs before locking. This does not reclaim queued output. |
-| `a0d45af50409` | JeffyCN | Collect leftover JPEG output before reset | TAKE | Reclaim attached packets once on interrupted stops through our task queue, not a second frame reader. |
+| `a0d45af504099b4b82f3d3377019a63d357e7cef` | JeffyCN (Jeffy Chen) | Collect leftover JPEG output before reset | TAKE | Reclaim attached packets once on interrupted stops through our task queue, not a second frame reader. |
 | `a09d56bbbb5c` | JeffyCN | Extract RGA conversion and share format lookup | NO | The lookup hides later formats and direct blits bypass our driver and health checks. |
 | `b673bdc42de8` | JeffyCN | Add GPU conversion | NO | Readback copies pixels and a failed render can report success. |
 | `890834cccdda` | JeffyCN | Retry decoder conversions on the GPU | NO | Keep explicit RGA failures rather than retrying through a second backend. |
-| `df7135470202` | JeffyCN | Advertise H.264 constrained baseline | TAKE | Strict peers need the profile in both the template and actual caps when the header supports it. |
+| `df7135470202f6096cef28c95a437a84663910bc` | JeffyCN (Fabien Danieau) | Advertise H.264 constrained baseline | TAKE | Strict peers need the profile in both the template and actual caps when the header supports it. |
 | `bd16b2b5c756` | JeffyCN | Derive H.264 level from input blocks and rate | NO | Ignores bitrate and output scaling. Use the single rate table approach below. |
 | `048e72f4f866` | JeffyCN | Offer DMA-BUF across video encoder formats | LATER | H.26x already accepts NV12. Verify other layouts individually. |
 | `4b68d0fba9ec` | JeffyCN | Request one more buffer than the pending limit | NO | Avoid a 17-picture minimum at default depth without a camera memory budget. |
@@ -75,7 +78,7 @@ the reasons below refer to earlier CERALIVE work unless otherwise noted.
 | `a0a66c92801d` | JeffyCN | Handle packed 10-bit stride and retry failed format setup | LATER | Verify packed input separately and test retries through final negotiation, not just stride setup. |
 | `f30bd7b47ff4` | JeffyCN | Route 8-bit 4:2:2 input by codec | LATER | Verify native imports and chroma order before changing conversion rules. |
 | `ba4890ea871f` | JeffyCN | Strip IVF headers from VP8 encoder output | NO | RK3588 is not expected to register this encoder. |
-| `e16667c4a520` | JeffyCN | Bound decoder packet retries | TAKE | Limit refused input to two seconds of polling, cancel on flush and exclude blocked downstream pushes. |
+| `e16667c4a520d36aa42d43b82f794dca95590acf` | JeffyCN (Jeffy Chen) | Bound decoder packet retries | TAKE | Limit refused input to two seconds of polling, cancel on flush and exclude blocked downstream pushes. |
 | `70471c9fbc86` | JeffyCN | Mark JPEG output parsed and identify SOF 0 | LATER | Verify one complete baseline image per buffer before changing caps. |
 | `80268cb60739` | JeffyCN | Accept DMA_DRM in the X sink | LATER | Check actual plane support and failed imports without a fallback pool first. |
 | `c44de6e64016` | JeffyCN | Add a shared blitter and `rgavideoconvert` | NO | A new factory, normal pixel copies and newer DRM APIs conflict with our converter contract. |
@@ -85,7 +88,7 @@ the reasons below refer to earlier CERALIVE work unless otherwise noted.
 | `09074abc09a5` | JeffyCN | Refuse conversion after failed AFBC input import | LATER | Also check rotation, scaling and split memory before enabling compressed encoder input paths. |
 | `e2dd36bde817` | JeffyCN | Correct encoder transfer and mapping failures | NO | Already covered locally. This intermediate change passes a null destination to RGA. |
 | `c8561b9f6daf` | JeffyCN | Check downstream endpoints before offering DMA | NO | Accepting plain caps does not prove DMA feature support. |
-| `2e8cf45a53fa` | JeffyCN | Avoid compressed decode when conversion is needed | TAKE | Request no AFBC for transforms, including crop, to avoid a predictable negotiation failure. |
+| `2e8cf45a53fad97aa62ad4b8d0bf0f172a00eaf9` | JeffyCN (Jeffy Chen) | Avoid compressed decode when conversion is needed | TAKE | Request no AFBC for transforms, including crop, to avoid a predictable negotiation failure. |
 | `94cb97af1a42` | JeffyCN | Route compressed frames through GPU or RGA | NO | No qualified GPU path, and passing crop metadata is not the same as applying crop. |
 | `8adf512178f4` | JeffyCN | Remove the forced RFBC label | LATER | Check override users and detection on older MPP headers first. |
 | `c32dd6a7b4ee` | JeffyCN | Remove KMS and decoder DMA feature switches | NO | Existing pipelines rely on explicit controls. |
@@ -103,7 +106,7 @@ the reasons below refer to earlier CERALIVE work unless otherwise noted.
 | `b8bcc955a8b7` | JeffyCN | Forward unchanged DMA frames | LATER | Verify layout, color, pool compatibility and buffer lifetime before bypassing conversion. |
 | `c7a1c65b6443` | JeffyCN | Reuse padded input from the same heap | LATER | Test layout and size checks with actual producer pools before reusing storage. |
 | `f8fe4e36d997` | JeffyCN | Prefer the input format during negotiation | NO | Our converter already prefers it within the chosen caps structure. |
-| `f116bf3dffdb` | JeffyCN | Align mapped RGA reads | TAKE | Use Josef Kolář's finding to warn once about misalignment. Keep streaming without adding a CPU copy. |
+| `f116bf3dffdbd972dfffa298cf3c15d467796b92` | JeffyCN (Josef Kolář) | Align mapped RGA reads | TAKE | Warn once about misalignment. Keep streaming without adding a CPU copy. |
 | `a3c95b615106` | JeffyCN | Guard packed NV16 decoder and X mappings | NO | We already probe the enum and do not use those DRM cases. |
 
 #### irlserver
@@ -150,8 +153,8 @@ different commit IDs. A matching local fix does not imply identical files.
 | `95e53c6cdcfe` | irlserver | Finish the retained picture at drain | NO | `133cd9f` already finishes it. A new picture carrying end of stream is a separate case. |
 | `dd6003df5e89` | irlserver | Free copied frame list nodes on reset | NO | `458a4a4` already releases the list. |
 | `d87326cc8b2c` | irlserver | Gate packed 10-bit decoder caps on build support | NO | `b336ba3` already guards the format names. |
-| `7b5622cca135` | irlserver | Select the lowest fitting H.264 level from one table | TAKE | Make `auto` opt-in for smaller streams. Keep the level 4 default and only raise levels during live rate changes. |
-| `02f88294bb91` | irlserver | Rename the anti-flicker setting | TAKE | Support both MPP generations. Try `tune:anti_flicker_str` first per encoder, then `tune:atf_str` only on refusal. |
+| `7b5622cca13513630ae027a31a6d7491d3c0c385` | irlserver (Thomas Lekanger) | Select the lowest fitting H.264 level from one table | TAKE | Make `auto` opt-in for smaller streams. Keep the level 4 default and only raise levels during live rate changes. |
+| `02f88294bb912fea467938b3fa981691d5e94ad2` | irlserver (Thomas Lekanger) | Rename the anti-flicker setting | TAKE | Support both MPP generations. Try `tune:anti_flicker_str` first per encoder, then `tune:atf_str` only on refusal. |
 
 #### irlserver merges without a separate code change
 

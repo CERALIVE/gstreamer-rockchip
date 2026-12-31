@@ -5,6 +5,40 @@ This public CeraLive fork maintains and validates the H.264/H.265 encoder and
 decoder paths used by the CeraLive streaming stack, and extends the upstream
 nine-factory plugin set to eleven with two first-party librga elements.
 
+## CeraLive 1.15.0
+
+1.15.0 is our fork version. Upstream stays at 1.14.4. The first package
+version in this series is `1.15.0+ceralive.1`.
+
+We tested these changes on the host and in arm64 CI on Bookworm and
+Trixie. We have not tested them on a board yet.
+
+- The encoder avoids a bitrate calculation overflow at 59.94 and 29.97 fps
+  without changing the frame rate it reports. It restores settings after a restart.
+- During live H.264 or H.265 encoding, an empty packet triggers a restart
+  attempt if drops were disabled for that picture. This does not happen
+  during a flush, a format change or an end-of-stream drain. After a
+  successful restart, the encoder requests a key picture on the next input.
+  In host tests at 30 to 60 fps, MPP often crashed after
+  an H.264 picture failed, before the encoder could recover.
+- H.264 reports the profile that peers expect and offers `level=auto`.
+  H.264 and H.265 apply the new level to the first resized picture.
+- A stuck bitrate change or key frame request can now raise an error while
+  the call is still blocked. The error does not unblock MPP.
+- The video decoder reports a stalled drain before resetting MPP. With
+  `ignore-error` on, it keeps damaged pictures that have a buffer.
+  In the H.264 test, input resumed after 2.5 seconds without an error.
+- The JPEG decoder releases pending packets on stop, reports failed output
+  calls and stops scaling when the input returns to the requested size.
+  At end of stream it waits up to two seconds without progress for the
+  last MJPEG picture before reporting an error.
+- The compositor passes inset opacity to RGA. Tests also cover moving and
+  removing the inset while a frame is being drawn.
+- The MPP converter warns once about misaligned input. The X11 sink handles
+  high modifier bits and fills the render area when aspect preservation is off.
+
+See the [host tests for each fix](docs/fix-audit.md#1150-host-tests).
+
 ## Maintainer notice
 
 This fork is maintained by **CeraLive** at
@@ -45,7 +79,12 @@ The runtime retains `librga.so.2` and provides `librga2 (= 2.2.0)`. The plugin
 package therefore keeps its `librga2` virtual dependency, also allowing the
 legacy Radxa runtime for rollback; it does not depend on the provider's new name.
 
-The two required Build Check lanes deliberately use different RGA inputs:
+For code changes, Build Check also requires two native arm64 jobs on Trixie.
+`asan` checks for memory errors, leaks and undefined behavior. `tsan` checks
+for data races. Both cover MPP and RGA. The address checker also runs the
+two X11 sink tests.
+
+The two package builds use different RGA inputs:
 
 | Build environment | RGA runtime / headers | What a green result proves |
 |---|---|---|
@@ -127,12 +166,9 @@ The interposer is excluded from production builds and is never installed.
 
 ## Kernel fault bridge (opt-in)
 
-A real RK3588 encode fault — an RKVENC job timeout, a reset, or the ~500 ms
-timeout consequence of an IOMMU page fault — cannot reach the encoder's bounded
-restart through libmpp. The pinned library's async return set is only
-`MPP_OK` / `MPP_NOK` / `MPP_ERR_TIMEOUT`, and the plugin deliberately treats the
-latter two as non-restartable, so `encoder-restarts` could never move for a
-hardware fault however badly the silicon behaved.
+The pinned MPP library's return codes do not identify a hardware fault.
+An empty packet can signal a failed picture, but when the encoder allows
+drops it cannot tell a failure from an intentional drop.
 
 The bridge supplies that signal **around** libmpp instead of through it. The
 RK3588 media island already publishes a complete session→task→fault correlation

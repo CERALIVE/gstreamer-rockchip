@@ -104,9 +104,9 @@ variables.
   no shipped stride edit follows without decisive evidence and separate review.
 - The pre-existing 4K59.94 H.265 SIGSEGV. That fault is out of scope and must not
   be chased or reclassified by these drills.
-- ThreadSanitizer or LeakSanitizer cleanliness. TSAN cannot start under the known
-  qemu-user VMA layout and LSan cannot complete there; deterministic mock seams
-  and counters substitute only for the specific properties they assert.
+- ThreadSanitizer or LeakSanitizer results from emulated runs. In the tested
+  qemu-user environment, ThreadSanitizer cannot start and LeakSanitizer cannot
+  finish. Use the native arm64 jobs for those results.
 - A result from an unreachable board. Such a run is `SKIPPED-unreachable` with an
   attempt transcript, never PASS.
 - That d5's PSNR threshold means bit-exactness. RGA is a fixed-function 2D

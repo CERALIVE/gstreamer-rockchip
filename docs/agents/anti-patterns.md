@@ -34,7 +34,7 @@
   `pid` in `sessions-summary` is the creating thread's TID and that thread can
   die while the session lives, which is why ownership is resolved at `start()`,
   cached, and only ever unioned.
-- Do not claim sanitizer coverage that the qemu-user environment cannot run.
+- Do not count emulated qemu-user runs as ThreadSanitizer or LeakSanitizer coverage.
 - Do not let a board drill install a package without recording package, kernel,
   and final verdict, and do not infer PASS from a command merely completing.
 - Do not run the pre-commit hook casually: it checks the whole MPP subtree and
