@@ -2979,6 +2979,10 @@ capture_video_drop (GstDebugCategory * category, GstDebugLevel level,
 {
   const gchar *text;
 
+  (void) file;
+  (void) function;
+  (void) line;
+  (void) object;
   if (level != GST_LEVEL_DEBUG ||
       strcmp (gst_debug_category_get_name (category), "mppdec"))
     return;
@@ -3221,6 +3225,43 @@ check_video_compression (void)
 }
 
 static void
+check_video_damage_policy (gboolean ignore)
+{
+  GstHarness *h = gst_harness_new ("mppvideodec");
+  guint i;
+
+  g_object_set (h->element, "ignore-error", ignore, NULL);
+  mpp_mock_dec_arm (DEC_WIDTH, DEC_HEIGHT);
+  gst_harness_set_src_caps_str (h, H264_BYTE_STREAM_CAPS);
+
+  /* No backing, clean, damaged, discarded, then both marks on the tail. */
+  mpp_mock_dec_plan_flags (2, TRUE, FALSE, FALSE);
+  mpp_mock_dec_plan_flags (3, FALSE, TRUE, FALSE);
+  mpp_mock_dec_plan_flags (4, TRUE, TRUE, TRUE);
+  for (i = 0; i < 5; i++) {
+    mpp_mock_dec_set_output_buffers (i != 0);
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (i) : -1, 0x40 + i);
+    g_assert_cmpint (gst_harness_push (h, make_input_buffer (i)), ==, GST_FLOW_OK);
+    g_assert_true (wait_for_accounted_outputs (i + 1));
+    if (!i)
+      g_assert_cmpuint (pending_frame_count (h), ==, 0);
+  }
+  g_assert_cmpint (finish_decoder (h), ==, GST_FLOW_OK);
+  for (i = 1; i <= (ignore ? 4 : 1); i++) {
+    GstBuffer *out = gst_harness_try_pull (h);
+
+    g_assert_nonnull (out);
+    g_assert_cmpuint (output_identity (out), ==, 0x40 + i);
+    g_assert_cmpuint (GST_BUFFER_PTS (out), ==, input_pts (i));
+    gst_buffer_unref (out);
+  }
+  g_assert_null (gst_harness_try_pull (h));
+  g_print ("ignore-error=%d: %u delivered, no bufferless output\n",
+      ignore, ignore ? 4 : 1);
+  stop_decoder (h);
+}
+
+static void
 run_accounting_tests (void)
 {
   test_unmatched_pts_pending_list_is_bounded ();
@@ -3259,6 +3300,8 @@ main (int argc, char **argv)
   gst_init (&argc, &argv);
 
   if (argc == 2 && !strcmp (argv[1], "video-policy")) {
+    check_video_damage_policy (FALSE);
+    check_video_damage_policy (TRUE);
     check_video_compression ();
     check_video_drop_reasons ();
     goto done;

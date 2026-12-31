@@ -1673,13 +1673,17 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
     goto drop;
   }
 
-  if (mpp_frame_get_errinfo (mframe)) {
-    gst_mpp_dec_count_drop (self, "decoder error", &drops->decoder_errors);
-    goto drop;
-  }
-  if (mpp_frame_get_discard (mframe)) {
-    gst_mpp_dec_count_drop (self, "discard flag", &drops->discards);
-    goto drop;
+  /* Newer MPP can leave both marks set despite MPP_DEC_SET_DISABLE_ERROR.
+   * JPEG uses a separate task path and still rejects marked output. */
+  if (!self->ignore_error || self->mpp_type == MPP_VIDEO_CodingMJPEG) {
+    if (mpp_frame_get_errinfo (mframe)) {
+      gst_mpp_dec_count_drop (self, "decoder error", &drops->decoder_errors);
+      goto drop;
+    }
+    if (mpp_frame_get_discard (mframe)) {
+      gst_mpp_dec_count_drop (self, "discard flag", &drops->discards);
+      goto drop;
+    }
   }
 
   if (self->info_change_pending || (!self->convert &&
