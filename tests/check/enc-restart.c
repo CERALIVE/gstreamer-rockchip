@@ -384,6 +384,50 @@ GST_START_TEST(test_get_packet_error_restarts_but_timeout_does_not) {
 }
 GST_END_TEST
 
+static void submit_last_picture_and_eos(MppCtx ctx, MppApi *api) {
+  MppPacket packet;
+  fail_unless_equals_int(mpp_packet_init(&packet, NULL, 0), MPP_OK);
+  fail_unless_equals_int(api->decode_put_packet(ctx, packet), MPP_OK);
+  mpp_packet_deinit(&packet);
+  fail_unless_equals_int(mpp_packet_init(&packet, NULL, 0), MPP_OK);
+  mpp_packet_set_eos(packet);
+  fail_unless_equals_int(api->decode_put_packet(ctx, packet), MPP_OK);
+  mpp_packet_deinit(&packet);
+}
+
+GST_START_TEST(test_mock_empty_poll_keeps_last_picture_before_eos) {
+  MppCtx ctx;
+  MppApi *api;
+  MppFrame frame = NULL;
+  mpp_mock_dec_arm(320, 240);
+  mpp_mock_dec_set_output_buffers(1);
+  fail_unless_equals_int(mpp_create(&ctx, &api), MPP_OK);
+  fail_unless_equals_int(mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingAVC), MPP_OK);
+
+  mpp_mock_dec_on_empty_poll(submit_last_picture_and_eos, api);
+  fail_unless_equals_int(api->decode_get_frame(ctx, &frame), MPP_OK);
+  fail_unless_equals_int(mpp_mock_dec_accepted_eos(), 1);
+  fail_unless(!frame, "empty poll returned a frame before the last picture (EOS=%u)",
+              mpp_frame_get_eos(frame));
+  fail_unless_equals_int(api->decode_get_frame(ctx, &frame), MPP_OK);
+  fail_unless(frame && mpp_frame_get_info_change(frame) && !mpp_frame_get_eos(frame));
+  mpp_frame_deinit(&frame);
+  fail_unless_equals_int(api->control(ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL), MPP_OK);
+  fail_unless_equals_int(api->decode_get_frame(ctx, &frame), MPP_OK);
+  fail_unless(frame && mpp_frame_get_buffer(frame) && !mpp_frame_get_eos(frame));
+  mpp_frame_deinit(&frame);
+  fail_unless_equals_int(api->decode_get_frame(ctx, &frame), MPP_OK);
+  fail_unless(frame && mpp_frame_get_eos(frame) && !mpp_frame_get_buffer(frame));
+  mpp_frame_deinit(&frame);
+  fail_unless_equals_int(api->decode_get_frame(ctx, &frame), MPP_OK);
+  fail_unless(!frame);
+  mpp_destroy(ctx);
+  mpp_mock_dec_disarm();
+  mpp_mock_dec_release_packets();
+  fail_unless_equals_int(mpp_mock_dec_live_output_buffers(), 0);
+}
+GST_END_TEST
+
 GST_START_TEST(test_mock_video_eos_marker_is_bufferless) {
   MppCtx ctx;
   MppApi *api;
@@ -662,6 +706,7 @@ static Suite *enc_restart_suite(void) {
   tcase_add_test(mock, test_mock_jpeg_output_owns_matching_packet);
   tcase_add_test(mock, test_mock_interrupted_jpeg_is_not_a_release);
   tcase_add_test(mock, test_mock_video_eos_marker_is_bufferless);
+  tcase_add_test(mock, test_mock_empty_poll_keeps_last_picture_before_eos);
   suite_add_tcase(suite, mock);
   tcase_add_test(test_case, test_four_errors_exhaust_three_restart_budget);
   tcase_add_test(test_case,

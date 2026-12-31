@@ -16,6 +16,8 @@ int mpp_mock_enc_picture(unsigned index, MockEncPicture *picture);
 unsigned mpp_mock_enc_rejected_writes(const char *key);
 unsigned mpp_mock_enc_duplicate_dequeues(void);
 void mpp_mock_dec_arm(unsigned width, unsigned height);
+/* Run once on this thread after an empty snapshot, before checking EOS. */
+void mpp_mock_dec_on_empty_poll(void (*submit)(MppCtx, MppApi *), MppApi *api);
 void mpp_mock_dec_set_output_buffers(int enabled);
 void mpp_mock_dec_set_frame_format(MppFrameFormat format);
 void mpp_mock_dec_set_strides(unsigned pitch, unsigned plane_height);

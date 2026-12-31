@@ -181,6 +181,8 @@ static atomic_int dec_color_range;
 static atomic_int dec_info_change_sent;
 static atomic_int dec_info_change_unready;
 static atomic_uint dec_queued;
+static _Thread_local void (*dec_empty_poll)(MppCtx, MppApi *);
+static _Thread_local MppApi *dec_poll_api;
 static atomic_uint dec_outputs;
 static atomic_uint dec_eos_seen;
 static atomic_uint dec_accepted_eos;
@@ -560,8 +562,11 @@ static MPP_RET dec_report_info_change(MppFrame *p) {
   *p = (MppFrame)dec_new_frame(-1, 1, 0);
   return *p ? MPP_OK : MPP_NOK;
 }
+void mpp_mock_dec_on_empty_poll(void (*submit)(MppCtx, MppApi *), MppApi *api) {
+  dec_empty_poll = submit;
+  dec_poll_api = api;
+}
 static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
-  (void)c;
   if (!p)
     return MPP_NOK;
   *p = NULL;
@@ -596,10 +601,17 @@ static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
          !atomic_compare_exchange_weak(&dec_queued, &queued, queued - 1))
     ;
   if (!queued) {
+    if (dec_empty_poll) {
+      void (*submit)(MppCtx, MppApi *) = dec_empty_poll;
+      dec_empty_poll = NULL;
+      submit(c, dec_poll_api);
+    }
     unsigned eos_seen = atomic_load(&dec_eos_seen);
 
-    if (eos_seen && atomic_compare_exchange_strong(&dec_eos_seen,
-            &eos_seen, 0)) {
+    /* The producer may have queued its last picture and published EOS
+     * since the empty snapshot. Leave both for the next poll in that case. */
+    if (eos_seen && !atomic_load(&dec_queued) &&
+        atomic_compare_exchange_strong(&dec_eos_seen, &eos_seen, 0)) {
       if (mpp_frame_init(p) != MPP_OK)
         return MPP_NOK;
       ((MockFrame *)*p)->eos = 1;
@@ -1671,6 +1683,7 @@ unsigned mpp_mock_dec_live_packets(void) {
   return atomic_load(&dec_arena_packets);
 }
 void mpp_mock_dec_arm(unsigned width, unsigned height) {
+  mpp_mock_dec_on_empty_poll(NULL, NULL);
   mpp_mock_dec_release_packets();
   atomic_store(&dec_pitch, 0);
   atomic_store(&dec_plane_height, 0);
