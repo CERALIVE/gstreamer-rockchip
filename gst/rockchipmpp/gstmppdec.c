@@ -1364,9 +1364,12 @@ gst_mpp_dec_get_frame (GstVideoDecoder * decoder, GstClockTime pts)
       for (l = frames; l; l = l->next) {
         GstVideoCodecFrame *f = l->data;
 
-        if (f->pts < pts && pts - f->pts >= 5 * GST_MSECOND)
+        if (f->pts < pts && pts - f->pts >= 5 * GST_MSECOND) {
+          GST_WARNING_OBJECT (self, "discarding out-dated frame (#%d)",
+              f->system_frame_number);
           gst_video_decoder_release_frame (decoder,
               gst_video_codec_frame_ref (f));
+        }
       }
       goto out;
     }

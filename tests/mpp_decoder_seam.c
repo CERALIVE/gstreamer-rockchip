@@ -3309,6 +3309,59 @@ check_auto_ten_bit (gboolean is422, gboolean linear)
 }
 
 static void
+capture_outdated_frame (GstDebugCategory * category, GstDebugLevel level,
+    const gchar * file, const gchar * function, gint line, GObject * object,
+    GstDebugMessage * message, gpointer data)
+{
+  guint frame;
+
+  (void) file;
+  (void) function;
+  (void) line;
+  (void) object;
+  if (level == GST_LEVEL_WARNING &&
+      !strcmp (gst_debug_category_get_name (category), "mppdec") &&
+      sscanf (gst_debug_message_get (message),
+          "discarding out-dated frame (#%u)", &frame) == 1)
+    g_async_queue_push (data, GUINT_TO_POINTER (frame + 1));
+}
+
+static void
+check_outdated_frames_are_logged (void)
+{
+  /* Input 1 has no timestamp, and MPP never returns inputs 2 and 3. */
+  static const guint returned[] = { 0, 4, 5 };
+  GstHarness *h = start_decoder (FALSE);
+  GAsyncQueue *frames = g_async_queue_new ();
+  guint i;
+
+  gst_debug_set_threshold_for_name ("mppdec", GST_LEVEL_WARNING);
+  gst_debug_add_log_function (capture_outdated_frame, frames, NULL);
+  mpp_mock_dec_set_output_buffers (TRUE);
+  for (i = 0; i < G_N_ELEMENTS (returned); i++)
+    mpp_mock_dec_plan_output (i, i ? (RK_S64) input_pts (returned[i]) : -1,
+        returned[i] + 1);
+  g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
+  g_assert_true (wait_for_accounted_outputs (1));
+  mpp_mock_dec_set_output_paused (TRUE);
+  for (i = 1; i < 6; i++) {
+    GstBuffer *input = i == 1 ? make_untimestamped_input_buffer (64) :
+        make_input_buffer (i);
+
+    g_assert_cmpint (gst_harness_push (h, input), ==, GST_FLOW_OK);
+  }
+  mpp_mock_dec_set_output_paused (FALSE);
+  g_assert_true (wait_for_accounted_outputs (G_N_ELEMENTS (returned)));
+  for (i = 2; i < 4; i++)
+    g_assert_cmpuint (GPOINTER_TO_UINT (g_async_queue_try_pop (frames)), ==,
+        i + 1);
+  g_assert_null (g_async_queue_try_pop (frames));
+  gst_debug_remove_log_function_by_data (frames);
+  g_async_queue_unref (frames);
+  stop_decoder (h);
+}
+
+static void
 check_auto_compression (gboolean disable420, gboolean disable422)
 {
   const gboolean supports420 =
@@ -3536,6 +3589,7 @@ main (int argc, char **argv)
     check_video_damage_policy (TRUE);
     check_video_compression ();
     check_video_drop_reasons ();
+    check_outdated_frames_are_logged ();
     goto done;
   }
 
