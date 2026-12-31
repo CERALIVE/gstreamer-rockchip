@@ -79,7 +79,9 @@ struct _GstMppDec
   gint drain_output_generation;
   gint64 drain_since;
 
-  /* A later output failure is the same stuck decoder. Under the stream lock. */
+  /* A late picture can set task_ret back to GST_FLOW_OK before the output
+   * task stops. Remember the drain error until reset so a failed poll cannot
+   * report the same stall twice. Protected by the stream lock. */
   gboolean drain_error_posted;
 
   /* Odd while processing output, even while polling MPP. */

@@ -2513,18 +2513,41 @@ start_jpeg (gboolean yuv422, gint width)
   return h;
 }
 
+static GstPad *flush_on_dequeue;
+
+static MPP_RET
+flush_after_dequeue (MppCtx ctx, MppPortType port, MppTask * task)
+{
+  MPP_RET ret = original_api->dequeue (ctx, port, task);
+
+  if (port == MPP_PORT_INPUT && flush_on_dequeue)
+    g_assert_true (gst_pad_send_event (flush_on_dequeue, gst_event_new_flush_start ()));
+  return ret;
+}
+
+/* The flush arrives before the drain asks for an input task, or once it has
+ * one. Either way no end of stream packet may reach MPP. */
 static void
-check_jpeg_handoff (void)
+check_jpeg_handoff (gboolean has_task)
 {
   GstHarness *h = start_jpeg (FALSE, DEC_WIDTH);
   GstMppDecClass *klass = (GstMppDecClass *) G_OBJECT_GET_CLASS (h->element);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
   GstFlowReturn flow;
 
+  original_api = dec->mpi;
+  observed.dequeue = flush_after_dequeue;
+  dec->mpi = &observed;
   g_assert_cmpint (gst_harness_push (h, make_input_buffer (0)), ==, GST_FLOW_OK);
   g_assert_true (wait_for_accounted_outputs (1));
   video_shutdown = klass->shutdown;
-  klass->shutdown = flush_before_shutdown;
+  if (has_task)
+    flush_on_dequeue = GST_VIDEO_DECODER_SINK_PAD (h->element);
+  else
+    klass->shutdown = flush_before_shutdown;
   flow = finish_decoder (h);
+  flush_on_dequeue = NULL;
   klass->shutdown = video_shutdown;
   g_assert_cmpint (flow, ==, GST_FLOW_FLUSHING);
   g_assert_cmpuint (mpp_mock_dec_accepted_eos (), ==, 0);
@@ -3147,6 +3170,45 @@ check_refused_picture_during_drain (void)
 static GstPad *flush_on_put;
 
 static MPP_RET
+flush_during_input_retry (MppCtx ctx, MppPacket packet)
+{
+  MPP_RET result = original_api->decode_put_packet (ctx, packet);
+
+  if (mpp_mock_dec_put_calls () == 2) {
+    g_assert_true (gst_pad_send_event (flush_on_put, gst_event_new_flush_start ()));
+    /* The first refusal started the decoder's stall limit, which uses the
+     * system clock. */
+    g_usleep (2 * G_USEC_PER_SEC);
+  }
+  return result;
+}
+
+/* The flush arrives while a refused packet is offered again, and that call is
+ * refused only after the stall limit. The flush wins, it is not a failure. */
+static void
+check_flush_during_expired_input_retry (void)
+{
+  GstHarness *h = start_decoder (FALSE);
+  GstBus *bus = watch_errors (h);
+  GstMppDec *dec = (GstMppDec *) h->element;
+  MppApi observed = *dec->mpi;
+  GstFlowReturn result;
+
+  original_api = dec->mpi;
+  observed.decode_put_packet = flush_during_input_retry;
+  dec->mpi = &observed;
+  mpp_mock_dec_set_put_result (0, MPP_ERR_BUFFER_FULL);
+  flush_on_put = GST_VIDEO_DECODER_SINK_PAD (h->element);
+  result = gst_harness_push (h, make_input_buffer (0));
+  flush_on_put = NULL;
+  g_assert_cmpuint (mpp_mock_dec_put_calls (), ==, 2);
+  g_assert_cmpuint (take_errors (bus), ==, 0);
+  g_assert_cmpint (result, ==, GST_FLOW_FLUSHING);
+  g_assert_true (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  stop_watched_decoder (h, bus);
+}
+
+static MPP_RET
 flush_during_put (MppCtx ctx, MppPacket packet)
 {
   if (!flush_on_put)
@@ -3616,15 +3678,25 @@ main (int argc, char **argv)
 
   if (argc == 2 && !strcmp (argv[1], "jpeg-waits")) {
     check_jpeg_waits ();
-    check_jpeg_handoff ();
+    check_jpeg_handoff (FALSE);
+    check_jpeg_handoff (TRUE);
     check_jpeg_blocked_push (FALSE);
     check_jpeg_blocked_push (TRUE);
     goto done;
   }
 
-  if (argc == 2 && !strcmp (argv[1], "stuck")) {
+  /* Keep the combined command for direct runs. Meson times each half. */
+  if (argc == 2 && (!strcmp (argv[1], "stuck") ||
+          !strcmp (argv[1], "stuck-drain"))) {
     check_stuck_drain_reports_before_reset ();
     check_flush_during_refused_drain ();
+    check_flush_during_expired_input_retry ();
+    if (!strcmp (argv[1], "stuck-drain"))
+      goto done;
+  }
+
+  if (argc == 2 && (!strcmp (argv[1], "stuck") ||
+          !strcmp (argv[1], "stuck-input"))) {
     check_refused_input_reports_once (FALSE);
     check_refused_input_reports_once (TRUE);
     check_refused_picture_during_drain ();
