@@ -195,6 +195,19 @@ test('rockchipmpp decoder JPEG waits', decoder_seam,
   workdir : meson.project_build_root(),
   is_parallel : false)
 
+foreach policy : ['auto-native', 'auto-nv12-10', 'auto-nv16-10', 'auto-both']
+  test('rockchipmpp decoder ' + policy, decoder_seam,
+    args : [policy],
+    depends : [rockchipmpp, mock_mpp],
+    env : [
+      'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+      'MPP_MOCK_LOG=' + meson.project_build_root() / ('mpp-mock-' + policy + '.log'),
+      'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+    ],
+    workdir : meson.project_build_root(),
+    is_parallel : false)
+endforeach
+
 test('rockchipmpp decoder video policy', decoder_seam,
   args : ['video-policy'],
   depends : [rockchipmpp, mock_mpp],

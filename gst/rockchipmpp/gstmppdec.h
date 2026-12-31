@@ -178,6 +178,8 @@ void gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
     GST_VIDEO_CAPS_MAKE_WITH_FEATURES (GST_CAPS_FEATURE_MEMORY_DMABUF, fmts) \
     ", " MPP_DEC_FEATURE_RFBC " = (int) 1"
 
+gboolean gst_mpp_dec_can_use_fbc (GstMppDec * self);
+
 void gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder,
     GstVideoFormat format, gint width, gint height);
 

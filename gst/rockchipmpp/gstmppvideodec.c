@@ -39,6 +39,7 @@ struct _GstMppVideoDec
   GstMppDec parent;
 
   gint poll_timeout;
+  gboolean requested_fbc;
 };
 
 #define parent_class gst_mpp_video_dec_parent_class
@@ -187,6 +188,8 @@ gst_mpp_video_dec_set_format (GstVideoDecoder * decoder,
       return FALSE;
   }
 
+  if (!mppdec->input_state)
+    GST_MPP_VIDEO_DEC (decoder)->requested_fbc = FALSE;
   return pclass->set_format (decoder, state);
 }
 
@@ -197,8 +200,22 @@ gst_mpp_video_dec_startup (GstVideoDecoder * decoder)
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   GstVideoCodecState *state = mppdec->input_state;
   GstBuffer *codec_data = state->codec_data;
+  gboolean fbc = mppdec->fbc && gst_mpp_dec_can_use_fbc (mppdec);
   GstMapInfo mapinfo = { 0, };
   MppPacket mpkt;
+
+  /* Clear a reused context's old request before feeding the new headers. */
+  if (fbc || self->requested_fbc) {
+    MppFrameFormat mpp_format = MPP_FMT_YUV420SP;
+
+    if (fbc)
+      mpp_format |= MPP_FRAME_FBC_AFBC_V2;
+    if (mppdec->mpi->control (mppdec->mpp_ctx, MPP_DEC_SET_OUTPUT_FORMAT,
+            &mpp_format) == MPP_OK)
+      self->requested_fbc = fbc;
+    else if (!fbc)
+      return FALSE;
+  }
 
   /* Send extra codec data */
   if (codec_data) {
@@ -212,12 +229,6 @@ gst_mpp_video_dec_startup (GstVideoDecoder * decoder)
     mpp_packet_deinit (&mpkt);
     gst_buffer_unmap (codec_data, &mapinfo);
     gst_buffer_unref (codec_data);
-  }
-
-  if (mppdec->fbc) {
-    MppFrameFormat mpp_format = MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V2;
-    mppdec->mpi->control (mppdec->mpp_ctx, MPP_DEC_SET_OUTPUT_FORMAT,
-        &mpp_format);
   }
 
   self->poll_timeout = 0;

@@ -943,16 +943,9 @@ gst_mpp_dec_update_simple_video_info (GstVideoDecoder * decoder,
       align, FALSE, FALSE, NULL);
 }
 
-void
-gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
-    gint width, gint height)
+static GstVideoFormat
+gst_mpp_dec_output_format (GstMppDec * self, GstVideoFormat format)
 {
-  GstMppDec *self = GST_MPP_DEC (decoder);
-  GstVideoInfo *info = &self->info;
-
-  if (self->rotation % 180)
-    SWAP (width, height);
-
   /* Figure out output format */
   if (self->format != GST_VIDEO_FORMAT_UNKNOWN)
     /* Use specified format */
@@ -973,8 +966,101 @@ gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
     format = GST_VIDEO_FORMAT_NV12;
 #endif
 
-  gst_mpp_video_info_update_format (info, format,
+  return format;
+}
+
+void
+gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
+    gint width, gint height)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  if (self->rotation % 180)
+    SWAP (width, height);
+
+  gst_mpp_video_info_update_format (&self->info,
+      gst_mpp_dec_output_format (self, format),
       self->width ? : width, self->height ? : height);
+}
+
+static gboolean
+gst_mpp_dec_needs_conversion (GstMppDec * self, GstVideoFormat src,
+    GstVideoFormat dst, gint width, gint height)
+{
+  return self->rotation || src != dst ||
+      (self->width && self->width != width) ||
+      (self->height && self->height != height) ||
+      self->crop_x || self->crop_y ||
+      (self->crop_w && (gint) self->crop_w != width) ||
+      (self->crop_h && (gint) self->crop_h != height);
+}
+
+gboolean
+gst_mpp_dec_can_use_fbc (GstMppDec * self)
+{
+  /* Only native decoder layouts can pass through. YUV400, for example,
+   * has no Gst format here and would take the NV12 fallback. */
+  static const struct
+  {
+    const gchar *chroma;
+    guint depth;
+    MppFrameFormat format;
+  } layouts[] = {
+    {"4:2:0", 8, MPP_FMT_YUV420SP},
+    {"4:2:0", 10, MPP_FMT_YUV420SP_10BIT},
+    {"4:2:2", 8, MPP_FMT_YUV422SP},
+    {"4:2:2", 10, MPP_FMT_YUV422SP_10BIT},
+    {"4:4:4", 8, MPP_FMT_YUV444SP},
+    /* MPP's HEVC parser uses YUV444SP at both depths. */
+    {"4:4:4", 10, MPP_FMT_YUV444SP},
+  };
+  static const gchar *const fields[] = {
+    "bit-depth-luma", "bit-depth-chroma", "bit-depth"
+  };
+  GstStructure *caps = gst_caps_get_structure (self->input_state->caps, 0);
+  const gchar *chroma = gst_structure_get_string (caps, "chroma-format");
+  gboolean matched = FALSE;
+  guint i, depth = 0;
+
+  for (i = 0; i < G_N_ELEMENTS (fields); i++) {
+    guint value;
+    gint signed_value;
+
+    if (!gst_structure_has_field (caps, fields[i]))
+      continue;
+    if (!gst_structure_get_uint (caps, fields[i], &value)) {
+      if (!gst_structure_get_int (caps, fields[i], &signed_value))
+        return FALSE;
+      value = signed_value;
+    }
+    if (!value || (depth && depth != value))
+      return FALSE;
+    depth = value;
+  }
+
+  /* The control requests NV12. A fixed target needs positive evidence. */
+  if (self->format != GST_VIDEO_FORMAT_UNKNOWN &&
+      (depth != 8 || g_strcmp0 (chroma, "4:2:0")))
+    return FALSE;
+
+  /* With partial caps every possible native layout must pass the same
+   * conversion check as an info change. Zero size allows for resizes. */
+  for (i = 0; i < G_N_ELEMENTS (layouts); i++) {
+    GstVideoFormat src;
+
+    if ((chroma && strcmp (chroma, layouts[i].chroma)) ||
+        (depth && depth != layouts[i].depth))
+      continue;
+    src = gst_mpp_mpp_format_to_gst_format (layouts[i].format);
+    /* Missing headers alone don't imply an unlabeled input is 10-bit. */
+    if (src == GST_VIDEO_FORMAT_UNKNOWN && !depth)
+      continue;
+    if (gst_mpp_dec_needs_conversion (self, src,
+            gst_mpp_dec_output_format (self, src), 0, 0))
+      return FALSE;
+    matched = TRUE;
+  }
+  return matched;
 }
 
 static gboolean
@@ -1043,11 +1129,8 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
   dst_width = GST_VIDEO_INFO_WIDTH (info);
   dst_height = GST_VIDEO_INFO_HEIGHT (info);
 
-  if (self->rotation || dst_format != src_format ||
-      dst_width != width || dst_height != height ||
-      self->crop_x != 0 || self->crop_y != 0 ||
-      (self->crop_w != 0 && (gint) self->crop_w != width) ||
-      (self->crop_h != 0 && (gint) self->crop_h != height)) {
+  if (gst_mpp_dec_needs_conversion (self, src_format, dst_format, width,
+          height)) {
     if (afbc || rfbc || offset_x || offset_y) {
       GST_ERROR_OBJECT (self, "unable to convert with FBC or offsets (%d, %d)",
           offset_x, offset_y);
