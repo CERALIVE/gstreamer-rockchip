@@ -23,11 +23,9 @@ set -euo pipefail
 # development artifacts actually being absent — are properties of the produced
 # tree and cannot be proven by reading a script.
 
-# The release version. Upstream-style, NOT CalVer: the base tracks the meson
-# project version and only the +ceralive counter moves.
-readonly EXPECT_DEB_VERSION="1.14.4+ceralive.1"
-# The meson project() version, which this fork does not bump.
-readonly EXPECT_MESON_VERSION="1.14.4"
+# The builder defaults to the first package of this fork version.
+readonly EXPECT_DEB_VERSION="1.15.0+ceralive.1"
+readonly EXPECT_MESON_VERSION="1.15.0"
 readonly EXPECT_PACKAGE="gstreamer1.0-rockchip-ceralive"
 # FROZEN. The image's sysext exclusion globs and the MPP runtime-contract test
 # key on this filename and on the package-name prefix, by exact name.

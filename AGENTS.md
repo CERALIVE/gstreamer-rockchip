@@ -81,7 +81,7 @@ in both built MPP/RGA plugins. It is the complete gate authority.
 
 - Freeze `gstreamer1.0-rockchip` package prefix and `libgstrockchipmpp.so` / `libgstrockchiprga.so`; ship one `.deb`, not split RGA.
 - Never add this package to device-image REPOS; seed it only through the platform-layer URL+SHA pin swap.
-- Release versions are upstream-style `1.14.4+ceralive.N`, never CalVer. Release only from main after merged-head Build Check passes.
+- Use `1.15.0+ceralive.N`, never CalVer. 1.15.0 is our fork version. Upstream stays at 1.14.4. Release only from main after merged-head Build Check passes.
 - Our MPP/RGA elements are the production path; no generic fallback. CPU staging is debug-only; compositor has no CPU pixel path.
 - Publish only Trixie. Keep both suite build/smoke legs; Bookworm is internal portability coverage, never an APT/release input.
 - Wire `RGA_COMPAT_SUITE` per librga-fetch/install step; never force-install R0/R1 on Bookworm or lower their dependency floor.

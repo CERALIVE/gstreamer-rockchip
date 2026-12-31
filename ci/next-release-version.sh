@@ -5,12 +5,8 @@
 #
 #     <meson project version>+ceralive.<N>
 #
-# It mirrors the CeraLive `srt` fork's `1.5.6+ceralive.N`. The base tracks the
-# upstream release this plugin set is a fork of and is FROZEN — packaging's
-# package-contract.sh refuses a meson `project()` version other than 1.14.4 —
-# so only the counter ever moves. Reading the base out of meson.build rather
-# than restating it here is what keeps the two from drifting: there is one
-# number, in one file, and this script quotes it.
+# Read the base from meson.build. The package contract checks that it is
+# 1.15.0, our fork version. Upstream remains at 1.14.4.
 #
 # N is derived from the tags that already exist, not from a workflow input, so
 # a release can neither reuse nor skip a counter by typo. Tags that are not
