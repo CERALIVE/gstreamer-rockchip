@@ -56,12 +56,19 @@ struct _GstMppEnc
 
   /* stop handling new frame when flushing */
   gint flushing;
+  gint flush_generation;
+  gint admitted_generation;     /* stream lock */
+  gint64 drain_limit;
+  gint64 drain_deadline;
 
   /* drop frames when flushing but not draining */
   gboolean draining;
+  gboolean stopping;
 
   /* frame system numbers that are ready for sending to MPP */
   GList *frames;
+  /* input MppFrames that MPP accepted and has not returned */
+  GList *submitted;
 
   /* Max number of pending frames */
   guint32 max_pending;
@@ -72,8 +79,9 @@ struct _GstMppEnc
   GMutex event_mutex;
   GCond event_cond;
 
-  /* flow return from pad task */
-  GstFlowReturn task_ret;
+  /* Producer reads this without the stream lock during capacity waits. */
+  gint task_ret;
+  gint64 last_progress;
 
   MppEncHeaderMode header_mode;
   MppEncRcMode rc_mode;
@@ -112,6 +120,7 @@ struct _GstMppEnc
   /* Content-adaptive tuning. */
   gint scene_mode;              /* 0=default, 1=ipc, 2=ipc-ptz */
   guint anti_flicker;           /* temporal anti-flicker strength [0, 3], 0 = off */
+  const gchar *anti_flicker_key;
 
   gboolean zero_copy_pkt;
 
@@ -122,6 +131,7 @@ struct _GstMppEnc
   /* Set when width/height changes while the encoder is already running, so the
    * next frame reconfigures the scaler in place instead of rejecting the change. */
   gboolean res_dirty;
+    gboolean (*apply_codec_properties) (GstVideoEncoder * encoder);
 
   /* Temporal SVC. 0/1 = off (flat IPPP), 2/3/4 = tsvc2/tsvc3/tsvc4
    * hierarchical-P. Higher temporal layers are non-reference, so a downstream
@@ -133,6 +143,13 @@ struct _GstMppEnc
   gboolean ref_dirty;
 
   MppEncCfg mpp_cfg;
+  /* SET_CFG consumes change flags. Replay only the last accepted values. */
+  GstStructure *settings;
+  GstStructure *applied_settings;
+  MppEncHeaderMode applied_header;
+  MppEncSeiMode applied_sei;
+  guint applied_layers;
+  gboolean applied_may_drop;
 
   /* Sticky for the life of mpp_cfg: set when MPP refuses a config key, which
    * means the plugin's idea of the MPP config surface disagrees with the MPP it
@@ -173,6 +190,20 @@ struct _GstMppEnc
 #define GST_MPP_ENC_PROP_UNLOCK(encoder) \
   g_mutex_unlock (&GST_MPP_ENC (encoder)->prop_mutex)
 
+/* A pending resize must drain old pictures before applying live settings. */
+static inline gboolean
+gst_mpp_enc_apply_before_frame (GstVideoEncoder * encoder)
+{
+  GstMppEnc *self = GST_MPP_ENC (encoder);
+  gboolean resizing;
+
+  GST_MPP_ENC_PROP_LOCK (encoder);
+  resizing = self->res_dirty;
+  GST_MPP_ENC_PROP_UNLOCK (encoder);
+
+  return resizing || self->apply_codec_properties (encoder);
+}
+
 typedef void (*GstMppEncSnapshotPropertiesFunc) (GstVideoEncoder * encoder,
     gpointer snapshot);
 
@@ -184,8 +215,8 @@ typedef gboolean (*GstMppEncConfigurePropertiesFunc) (GstVideoEncoder * encoder,
 
 /* The three axes an H.264/H.265 level constrains.
  *
- * The framerate is the exact rational MPP is given (rc:fps_out_num over
- * rc:fps_out_denorm), NOT a rounded integer: a level's rate ceiling can sit
+ * The framerate is the exact output rate before MPP approximation,
+ * NOT a rounded integer: a level's rate ceiling can sit
  * between two whole framerates, so 1080p at 753/25 fps exceeds H.264 level 4
  * while the same stream truncated to 30 fps does not.
  *
@@ -223,6 +254,7 @@ gboolean gst_mpp_enc_cfg_set_u32 (GstMppEnc * self, const gchar * key,
 void gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
     GstMppEncRateInfo * rate);
 
+GstFlowReturn gst_mpp_enc_check_input (GstVideoEncoder * encoder);
 gboolean gst_mpp_enc_apply_properties (GstVideoEncoder * encoder);
 gboolean gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     GstMppEncSnapshotPropertiesFunc snapshot_codec_properties,

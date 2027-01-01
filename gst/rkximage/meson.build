@@ -17,3 +17,13 @@ rkximage = library('gstrkximage',
   install : true,
   install_dir : plugins_install_dir,
 )
+
+rkximage_test = executable('rkximage-test',
+  '../../tests/rkximage.c',
+  'gstkmsallocator.c', 'gstkmsbufferpool.c', 'gstkmsutils.c',
+  c_args : [gst_rockchip_args],
+  include_directories : [configinc],
+  dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, x11_dep, drm_dep],
+)
+test('rkximage modifier mask', rkximage_test, args : ['-p', '/rkximage/mask'])
+test('rkximage aspect ratio', rkximage_test, args : ['-p', '/rkximage/aspect'])

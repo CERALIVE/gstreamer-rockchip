@@ -19,6 +19,8 @@
 #include <string.h>
 #include <unistd.h>
 
+extern void mpp_mock_enc_set_packet_length(unsigned ordinal, size_t length);
+
 #define CAPS "video/x-raw,format=NV12,width=320,height=240,framerate=30/1"
 
 /* Exactly the TP_printk shapes in the island's mpp_trace.h. */
@@ -54,13 +56,29 @@ static void append_trace(const gchar *text) {
   close(fd);
 }
 
+/* The summary's pid field is the CREATING THREAD's TID. This process's main
+ * thread has TID == pid, so @session is ours and index 15 belongs to a pid
+ * that is not one of our threads -- the shape of cerastream's capture-probe
+ * child process. */
+static void write_summary(guint session) {
+  gchar *path = g_build_filename(instance_dir, "sessions-summary", NULL);
+  gchar *summary = g_strdup_printf("session: pid=%d index=%u\n"
+                                   " device: fdbd0000.rkvenc-core\n"
+                                   "session: pid=999999 index=15\n"
+                                   " device: fdbd0000.rkvenc-core\n",
+                                   (gint)getpid(), session);
+
+  write_file(path, summary);
+  g_free(summary);
+  g_free(path);
+}
+
 /* @foreign_only omits this process from the summary entirely, so no rkvenc
  * session is ours and every fault below must be rejected. */
 static void setup_fault_env(const gchar *threshold) {
   const gchar *events[] = {"mpp_task_queued", "mpp_core_selected",
                            "mpp_task_error", "mpp_task_done"};
   gchar *sessions_path;
-  gchar *summary;
   guint i;
 
   instance_dir = g_dir_make_tmp("ceralive-encfault-XXXXXX", NULL);
@@ -80,24 +98,14 @@ static void setup_fault_env(const gchar *threshold) {
   pipe_path = g_build_filename(instance_dir, "trace_pipe", NULL);
   fail_unless(g_file_set_contents(pipe_path, "", 0, NULL));
 
-  /* The summary's pid field is the CREATING THREAD's TID. This process's main
-   * thread has TID == pid, so index 11 is ours and index 15 belongs to a pid
-   * that is not one of our threads -- the shape of cerastream's capture-probe
-   * child process. */
-  sessions_path = g_build_filename(instance_dir, "sessions-summary", NULL);
-  summary = g_strdup_printf("session: pid=%d index=11\n"
-                            " device: fdbd0000.rkvenc-core\n"
-                            "session: pid=999999 index=15\n"
-                            " device: fdbd0000.rkvenc-core\n",
-                            (gint)getpid());
-  write_file(sessions_path, summary);
+  write_summary(11);
 
+  sessions_path = g_build_filename(instance_dir, "sessions-summary", NULL);
   g_setenv("GST_MPP_FAULT_BRIDGE", "1", TRUE);
   g_setenv("GST_MPP_FAULT_INSTANCE", instance_dir, TRUE);
   g_setenv("GST_MPP_FAULT_SESSIONS", sessions_path, TRUE);
   g_setenv("GST_MPP_FAULT_BRIDGE_THRESHOLD", threshold, TRUE);
 
-  g_free(summary);
   g_free(sessions_path);
 }
 
@@ -283,6 +291,109 @@ GST_START_TEST(test_bridge_is_inert_when_not_enabled) {
 
 GST_END_TEST;
 
+/* Returns once the output task has finished with this picture, including any
+ * restart it caused: the task holds the stream lock from before it releases the
+ * packet until it has polled the bridge. */
+static void push_and_settle(GstHarness *h, guint *index) {
+  fail_unless_equals_int(enc_test_push(h, (*index)++, 30), GST_FLOW_OK);
+  fail_unless(enc_test_wait_uint(mpp_mock_enc_packet_deinits, *index));
+  GST_VIDEO_ENCODER_STREAM_LOCK(h->element);
+  GST_VIDEO_ENCODER_STREAM_UNLOCK(h->element);
+}
+
+static void fail_picture(GstHarness *h, guint *index) {
+  mpp_mock_enc_set_packet_length(*index, 0);
+  push_and_settle(h, index);
+}
+
+/* A settled picture can still have missed a rate-limited bridge poll.
+ * Keep the output task working until it has counted all queued faults. */
+static void read_fault(GstHarness *h, guint *index, guint session,
+                       guint64 expected) {
+  gint64 deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+  gchar *trace = g_strdup_printf(
+      QUEUED(%u, %u) CORE_SEL(%u, 0) FAULT(%u, 0), session, *index, *index,
+      *index);
+
+  append_trace(trace);
+  g_free(trace);
+  do {
+    push_and_settle(h, index);
+    if (read_uint64(h, "kernel-faults") >= expected)
+      return;
+    g_usleep(2000);
+  } while (g_get_monotonic_time() < deadline);
+  fail_unless_equals_uint64(read_uint64(h, "kernel-faults"), expected);
+}
+
+/* The empty packet already rebuilt the encoder when the bridge reads the same
+ * failure's kernel event. That event belongs to the session the rebuild
+ * closed, so it must not ask for another one or use up the restart budget. */
+GST_START_TEST(test_rebuilt_failure_is_not_counted_again) {
+  static const struct {
+    const gchar *threshold;
+    guint failures;
+  } cases[] = {{"1", 1}, {"3", 3}};
+  GstHarness *h;
+  guint index = 0;
+  guint i;
+
+  mpp_mock_reset();
+  setup_fault_env(cases[__i__].threshold);
+
+  h = enc_test_harness("mpph264enc", CAPS);
+  push_and_settle(h, &index);
+
+  for (i = 0; i < cases[__i__].failures; i++) {
+    write_summary(12 + i);
+    fail_picture(h, &index);
+    fail_unless_equals_uint64(read_uint64(h, "encoder-restarts"), i + 1);
+
+    read_fault(h, &index, 11 + i, i + 1);
+    fail_unless_equals_uint64(read_uint64(h, "kernel-faults"), i + 1);
+    fail_unless_equals_uint64(read_uint64(h, "encoder-restarts"), i + 1);
+  }
+  /* A fourth restart would have ended the stream. */
+  push_and_settle(h, &index);
+
+  gst_harness_teardown(h);
+  teardown_fault_env();
+}
+
+GST_END_TEST;
+
+/* Faults counted before a rebuild were answered by it too. Faults on the new
+ * session still count, so the bridge keeps working afterwards. */
+GST_START_TEST(test_rebuild_starts_a_new_fault_count) {
+  GstHarness *h;
+  guint index = 0;
+
+  mpp_mock_reset();
+  setup_fault_env("2");
+
+  h = enc_test_harness("mpph264enc", CAPS);
+  read_fault(h, &index, 11, 1);
+  fail_unless_equals_uint64(read_uint64(h, "kernel-faults"), 1);
+
+  write_summary(12);
+  fail_picture(h, &index);
+  fail_unless_equals_uint64(read_uint64(h, "encoder-restarts"), 1);
+
+  read_fault(h, &index, 12, 2);
+  fail_unless_equals_uint64(read_uint64(h, "kernel-faults"), 2);
+  fail_unless_equals_uint64(read_uint64(h, "encoder-restarts"), 1);
+
+  append_trace(QUEUED(61, 12) CORE_SEL(61, 0) FAULT(61, 0));
+  read_fault(h, &index, 12, 4);
+  fail_unless_equals_uint64(read_uint64(h, "kernel-faults"), 4);
+  fail_unless_equals_uint64(read_uint64(h, "encoder-restarts"), 2);
+
+  gst_harness_teardown(h);
+  teardown_fault_env();
+}
+
+GST_END_TEST;
+
 static Suite *enc_fault_bridge_suite(void) {
   Suite *suite = suite_create("enc-fault-bridge");
   TCase *test_case = tcase_create("kernel-fault-restart");
@@ -294,6 +405,9 @@ static Suite *enc_fault_bridge_suite(void) {
                  test_foreign_session_fault_never_restarts_this_encoder);
   tcase_add_test(test_case, test_unjoinable_fault_never_restarts_this_encoder);
   tcase_add_test(test_case, test_bridge_is_inert_when_not_enabled);
+  tcase_add_loop_test(test_case, test_rebuilt_failure_is_not_counted_again, 0,
+                      2);
+  tcase_add_test(test_case, test_rebuild_starts_a_new_fault_count);
   suite_add_tcase(suite, test_case);
   return suite;
 }

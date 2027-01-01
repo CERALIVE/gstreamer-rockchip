@@ -3,25 +3,29 @@
 #include <rockchip/rk_mpi.h>
 #include <rockchip/rk_mpi_cmd.h>
 #include <rockchip/rk_venc_cfg.h>
+#include "mock_mpp.h"
 #include <glib.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
-static MppApi api;
+static atomic_int fail_next_create;
 typedef struct {
   char key[96];
   int64_t value;
   void *ptr;
   int kind;
+  int changed;
 } CfgEntry;
 typedef struct {
   CfgEntry entries[128];
+  unsigned char written[128];
   unsigned count;
 } MockCfg;
 typedef struct {
@@ -37,6 +41,7 @@ typedef struct {
  * without needing an MPP build that actually lacks the key. */
 #define ENC_CFG_REJECT_CAPACITY 4
 static char enc_cfg_rejected_keys[ENC_CFG_REJECT_CAPACITY][96];
+static atomic_uint enc_cfg_rejections[ENC_CFG_REJECT_CAPACITY];
 static unsigned enc_cfg_rejected_count;
 #define ENC_CFG_RECORD_CAPACITY 4096
 static int control_counts[512];
@@ -58,19 +63,22 @@ static atomic_uint enc_ref_cfg_calls;
 static atomic_uint enc_ref_cfg_resets;
 typedef struct MockPacket {
   MppFrame input_frame;
+  int omit_input_frame;
   MppBuffer buffer;
   size_t length;
-  unsigned id;
+  atomic_int dequeued;
   int has_intra_meta;
   int intra;
   int heap;
   int encoder_packet;
   int eos;
   int extra_data;
-  int alive;
+  atomic_int alive;
   int sent;
   int has_buffer;
   int mpp_owned;
+  int attached;
+  RK_S64 pts;
   struct MockPacket *next;
 } MockPacket;
 typedef struct MockBuffer {
@@ -78,7 +86,7 @@ typedef struct MockBuffer {
   size_t size;
   void *data;
   int index;
-  unsigned refs;
+  atomic_uint refs;
   size_t map_size;
   int enc_owned;
   int dec_owned;
@@ -97,12 +105,15 @@ typedef struct {
   MppPacket packet;
   int data_output;
   int accounted;
+  int damaged;
+  int discard;
   int eos;
 } MockFrame;
 typedef struct {
   RK_U32 width;
   RK_U32 height;
 } MockEncGeometryRecord;
+static MockEncPicture enc_pictures[ENC_CFG_RECORD_CAPACITY];
 typedef struct {
   MppPacket packet;
   MppFrame frame;
@@ -116,6 +127,7 @@ typedef struct {
 #define ENC_PLAN_DEFAULT_LENGTH 1
 static size_t enc_plan_length[ENC_PLAN_CAPACITY];
 static int enc_plan_length_armed[ENC_PLAN_CAPACITY];
+static int enc_plan_omit_input[ENC_PLAN_CAPACITY];
 /* Tri-state: unarmed (no KEY_OUTPUT_INTRA at all), present and zero, or
  * present and set. The pinned MPP writes the key on every output packet
  * (mpp/codec/mpp_enc_impl.cpp:2481), so the unarmed state is defensive
@@ -144,7 +156,6 @@ static atomic_uint enc_release_limit;
 static atomic_uint enc_queued_packets;
 static atomic_uint enc_dequeued_packets;
 static atomic_uint enc_duplicate_dequeues;
-static atomic_ullong enc_dequeue_mask;
 static atomic_uint enc_reset_generation;
 static atomic_uint enc_empty_polls_by_generation[ENC_RESET_GENERATIONS];
 static atomic_uint enc_packet_deinits;
@@ -153,7 +164,7 @@ static atomic_uint enc_live_packets;
 static atomic_int enc_reject_put;
 static atomic_uint enc_put_rejections;
 static atomic_uint enc_geometry_record_count;
-static MockEncGeometryRecord enc_geometry_records[ENC_PLAN_CAPACITY];
+static MockEncGeometryRecord enc_geometry_records[ENC_CFG_RECORD_CAPACITY];
 static atomic_uint enc_gap_empty_polls;
 static atomic_uint enc_gap_empty_polls_remaining;
 static atomic_uint enc_gap_empty_polls_per_packet;
@@ -172,8 +183,17 @@ static atomic_int dec_color_range;
 static atomic_int dec_info_change_sent;
 static atomic_int dec_info_change_unready;
 static atomic_uint dec_queued;
+static _Thread_local void (*dec_empty_poll)(MppCtx, MppApi *);
+static _Thread_local MppApi *dec_poll_api;
 static atomic_uint dec_outputs;
 static atomic_uint dec_eos_seen;
+static atomic_uint dec_accepted_eos;
+static atomic_int dec_swallow_eos;
+static atomic_int dec_fail_ready;
+static atomic_int dec_next_output_result;
+static atomic_uint dec_format_requests;
+static atomic_int dec_requested_format;
+static atomic_uint dec_pitch, dec_plane_height;
 static atomic_uint dec_reset_calls;
 static atomic_int dec_reset_pause_armed;
 static atomic_int dec_reset_pause_entered;
@@ -196,6 +216,8 @@ static atomic_uint dec_live_output_buffers;
 static atomic_int dec_track_glist_frees;
 static atomic_uint dec_glist_free_calls;
 #define DEC_OUTPUT_PLAN_CAPACITY 32
+enum { DAMAGED = 1, DISCARD = 2, EOS = 4 };
+static atomic_uint dec_flags[DEC_OUTPUT_PLAN_CAPACITY];
 static atomic_int dec_output_plan_armed[DEC_OUTPUT_PLAN_CAPACITY];
 static RK_S64 dec_output_plan_pts[DEC_OUTPUT_PLAN_CAPACITY];
 static uint8_t dec_output_plan_identity[DEC_OUTPUT_PLAN_CAPACITY];
@@ -215,6 +237,10 @@ static atomic_int jpeg_input_poll_result_once;
 static atomic_uint jpeg_input_dequeue_timeouts_remaining;
 static atomic_uint jpeg_input_dequeue_calls;
 static MockTask jpeg_task;
+static pthread_mutex_t jpeg_lock = PTHREAD_MUTEX_INITIALIZER;
+static GQueue jpeg_finished = G_QUEUE_INIT;
+static atomic_int jpeg_reject_input, jpeg_fail_conversion;
+static atomic_uint jpeg_attached, jpeg_released;
 static MockPacket *packet_allocs;
 static atomic_uint dec_arena_packets;
 static MockBuffer *dec_output_buffers;
@@ -252,13 +278,23 @@ static void pause_if_armed(atomic_int *armed, atomic_int *entered,
   while (!atomic_load(release))
     usleep(100);
 }
+static const char *cfg_key(const char *name) {
+  if (!strcmp(name, "rc:fps_in_denom"))
+    return "rc:fps_in_denorm";
+  if (!strcmp(name, "rc:fps_out_denom"))
+    return "rc:fps_out_denorm";
+  return name;
+}
 static MPP_RET cfg_set(MppEncCfg c, const char *name, int64_t v, void *ptr,
                        int kind) {
   MockCfg *m = cfg_of(c);
   CfgEntry *entry = NULL;
   for (unsigned i = 0; i < enc_cfg_rejected_count; i++)
-    if (!strcmp(enc_cfg_rejected_keys[i], name))
+    if (!strcmp(enc_cfg_rejected_keys[i], name)) {
+      atomic_fetch_add(&enc_cfg_rejections[i], 1);
       return MPP_NOK;
+    }
+  name = cfg_key(name);
   for (unsigned i = 0; i < m->count; i++) {
     if (!strcmp(m->entries[i].key, name)) {
       entry = &m->entries[i];
@@ -271,6 +307,9 @@ static MPP_RET cfg_set(MppEncCfg c, const char *name, int64_t v, void *ptr,
     entry = &m->entries[m->count++];
     snprintf(entry->key, sizeof(entry->key), "%s", name);
   }
+  m->written[entry - m->entries] = 1;
+  if (entry->kind != kind || entry->value != v || entry->ptr != ptr)
+    entry->changed = 1;
   entry->value = v;
   entry->ptr = ptr;
   entry->kind = kind;
@@ -282,10 +321,39 @@ static MPP_RET cfg_set(MppEncCfg c, const char *name, int64_t v, void *ptr,
 }
 static CfgEntry *cfg_find(MppEncCfg c, const char *n) {
   MockCfg *m = cfg_of(c);
+  n = cfg_key(n);
   for (unsigned i = 0; i < m->count; i++)
     if (!strcmp(m->entries[i].key, n))
       return &m->entries[i];
   return NULL;
+}
+/* mpp_enc_cfg.cpp shares a change flag across each of these sets. A changed
+ * member submits its cached siblings too, even to a newly created context. */
+static void cfg_expand_changes(MppEncCfg cfg) {
+  static const char *const groups[][6] = {
+      {"prep:width", "prep:height", "prep:hor_stride", "prep:ver_stride",
+       "prep:max_width", "prep:max_height"},
+      {"rc:fps_in_num", "rc:fps_in_denorm", "rc:fps_in_flex"},
+      {"rc:fps_out_num", "rc:fps_out_denorm", "rc:fps_out_flex", "rc:fps_chg_no_idr"},
+      {"rc:bps_target", "rc:bps_min", "rc:bps_max"},
+      {"h264:profile", "h264:level"},
+      {"h265:profile", "h265:level", "h265:tier"},
+  };
+  for (unsigned i = 0; i < G_N_ELEMENTS(groups); i++) {
+    CfgEntry *members[G_N_ELEMENTS(groups[0])];
+    unsigned count = 0;
+    int changed = 0;
+    for (unsigned j = 0; j < G_N_ELEMENTS(groups[i]) && groups[i][j]; j++) {
+      CfgEntry *entry = cfg_find(cfg, groups[i][j]);
+      if (entry) {
+        members[count++] = entry;
+        changed |= entry->changed;
+      }
+    }
+    if (changed)
+      for (unsigned j = 0; j < count; j++)
+        members[j]->changed = 1;
+  }
 }
 static void enc_cfg_record_acquire(void) {
   while (atomic_flag_test_and_set_explicit(&enc_cfg_record_lock,
@@ -318,10 +386,43 @@ static void record_enc_cfg(MppEncCfg cfg) {
   }
   enc_cfg_record_release();
 }
+static void set_output_layout(MockFrame *frame) {
+  frame->format = (MppFrameFormat)atomic_load(&dec_frame_format);
+  frame->width = dec_width;
+  frame->height = dec_height;
+  frame->horizontal_stride = atomic_load(&dec_pitch);
+  frame->vertical_stride = atomic_load(&dec_plane_height);
+  if (!frame->horizontal_stride)
+    frame->horizontal_stride = dec_width;
+  if (!frame->vertical_stride)
+    frame->vertical_stride = dec_height;
+  frame->color_range = (MppFrameColorRange)atomic_load(&dec_color_range);
+}
+static void set_output_flags(MockFrame *frame, unsigned ordinal) {
+  unsigned flags = ordinal < DEC_OUTPUT_PLAN_CAPACITY
+                       ? atomic_load(&dec_flags[ordinal]) : 0;
+  frame->damaged = !!(flags & DAMAGED);
+  frame->discard = !!(flags & DISCARD);
+  frame->eos = !!(flags & EOS);
+}
 static MPP_RET port_ok(MppCtx c, MppPortType t, MppPollType p) {
   (void)c;
+  if (t == MPP_PORT_OUTPUT) {
+    MPP_RET result = atomic_exchange(&dec_next_output_result, MPP_OK);
+    if (result != MPP_OK)
+      return result;
+    pthread_mutex_lock(&jpeg_lock);
+    int ready = atomic_load(&dec_enabled) && !atomic_load(&dec_output_paused) &&
+                !g_queue_is_empty(&jpeg_finished);
+    pthread_mutex_unlock(&jpeg_lock);
+    if (!ready && p > 0)
+      usleep((useconds_t)p * 1000);
+    return ready ? MPP_OK : MPP_ERR_TIMEOUT;
+  }
   if (atomic_load(&dec_enabled) && t == MPP_PORT_INPUT) {
     atomic_fetch_add(&jpeg_input_poll_calls, 1);
+    if (atomic_load(&jpeg_reject_input))
+      return MPP_ERR_TIMEOUT;
     if (atomic_exchange(&jpeg_block_input_poll_armed, 0)) {
       atomic_store(&jpeg_block_input_poll_entered, 1);
       while (!atomic_load(&jpeg_block_input_poll_release))
@@ -352,6 +453,13 @@ static MPP_RET deq_ok(MppCtx c, MppPortType t, MppTask *p) {
   if (!p)
     return MPP_NOK;
   *p = NULL;
+  if (t == MPP_PORT_OUTPUT) {
+    pthread_mutex_lock(&jpeg_lock);
+    if (atomic_load(&dec_enabled) && !atomic_load(&dec_output_paused))
+      *p = g_queue_pop_head(&jpeg_finished);
+    pthread_mutex_unlock(&jpeg_lock);
+    return MPP_OK;
+  }
   if (atomic_load(&dec_enabled) && t == MPP_PORT_INPUT) {
     atomic_fetch_add(&jpeg_input_dequeue_calls, 1);
     unsigned remaining = atomic_load(&jpeg_input_dequeue_timeouts_remaining);
@@ -370,15 +478,56 @@ static MPP_RET deq_ok(MppCtx c, MppPortType t, MppTask *p) {
 }
 static MPP_RET enq_ok(MppCtx c, MppPortType t, MppTask p) {
   (void)c;
-  (void)p;
-  if (atomic_load(&dec_enabled) && t == MPP_PORT_INPUT)
-    atomic_fetch_add(&jpeg_input_enqueues, 1);
+  MockTask *task = (MockTask *)p;
+  if (t == MPP_PORT_OUTPUT) {
+    g_free(task);
+    return MPP_OK;
+  }
+  if (!task || (!task->frame && !task->packet))
+    return MPP_OK;
+  MockFrame *frame = (MockFrame *)task->frame;
+  MockPacket *packet = (MockPacket *)task->packet;
+  if (!frame || !packet || (!packet->eos && frame->packet != task->packet))
+    return MPP_NOK;
+  atomic_fetch_add(&jpeg_input_enqueues, 1);
+  if (packet->eos) {
+    atomic_fetch_add(&dec_accepted_eos, 1);
+    /* The reusable EOS packet belongs to the element, not the picture. */
+    frame->packet = NULL;
+    frame->eos = 1;
+    if (frame->buffer)
+      mpp_frame_set_buffer(task->frame, NULL);
+    if (atomic_load(&dec_swallow_eos)) {
+      mpp_frame_deinit(&task->frame);
+      return MPP_OK;
+    }
+  } else {
+    unsigned ordinal = atomic_fetch_add(&dec_outputs, 1);
+    if (ordinal < DEC_OUTPUT_PLAN_CAPACITY &&
+        atomic_exchange(&dec_size_plan_armed[ordinal], 0)) {
+      dec_width = dec_size_plan_width[ordinal];
+      dec_height = dec_size_plan_height[ordinal];
+    }
+    set_output_layout(frame);
+    set_output_flags(frame, ordinal);
+    frame->data_output = 1;
+    frame->pts = packet->pts;
+    packet->attached = 1;
+    atomic_fetch_add(&jpeg_attached, 1);
+  }
+  /* The input slot is reusable immediately, even with multiple outputs due. */
+  MockTask *finished = g_new(MockTask, 1);
+  *finished = *task;
+  pthread_mutex_lock(&jpeg_lock);
+  g_queue_push_tail(&jpeg_finished, finished);
+  pthread_mutex_unlock(&jpeg_lock);
   return MPP_OK;
 }
-static MppBuffer dec_new_output_buffer(uint8_t identity) {
+static MppBuffer dec_new_output_buffer(MockFrame *frame, uint8_t identity) {
   MppBuffer buffer = NULL;
   MockBuffer *mock;
-  size_t size = (size_t)dec_width * dec_height * 3 / 2;
+  size_t size = (size_t)frame->horizontal_stride * frame->vertical_stride;
+  size += frame->format == MPP_FMT_YUV422SP ? size : size / 2;
 
   size = (size + 4095) & ~(size_t)4095;
   if (mpp_buffer_get_with_tag(NULL, &buffer, size, NULL, __func__) != MPP_OK)
@@ -388,6 +537,8 @@ static MppBuffer dec_new_output_buffer(uint8_t identity) {
   mock->dec_owned = 1;
   mock->dec_next = dec_output_buffers;
   dec_output_buffers = mock;
+  /* One reference for the arena, one for the picture. */
+  mpp_buffer_inc_ref(buffer);
   atomic_fetch_add(&dec_live_output_buffers, 1);
   if (pwrite(mock->fd, &identity, sizeof(identity), 0) !=
       (ssize_t)sizeof(identity))
@@ -400,17 +551,12 @@ static MockFrame *dec_new_frame(RK_S64 pts, RK_U32 info_change,
   MockFrame *f = calloc(1, sizeof(*f));
   if (!f)
     return NULL;
-  f->format = (MppFrameFormat)atomic_load(&dec_frame_format);
-  f->width = dec_width;
-  f->height = dec_height;
-  f->horizontal_stride = dec_width;
-  f->vertical_stride = dec_height;
+  set_output_layout(f);
   f->pts = pts;
-  f->color_range = (MppFrameColorRange)atomic_load(&dec_color_range);
   f->info_change = info_change;
   f->data_output = !info_change;
   if (f->data_output && atomic_load(&dec_output_buffers_enabled))
-    f->buffer = dec_new_output_buffer(identity);
+    f->buffer = dec_new_output_buffer(f, identity);
   return f;
 }
 static MPP_RET dec_report_info_change(MppFrame *p) {
@@ -418,28 +564,34 @@ static MPP_RET dec_report_info_change(MppFrame *p) {
   *p = (MppFrame)dec_new_frame(-1, 1, 0);
   return *p ? MPP_OK : MPP_NOK;
 }
+void mpp_mock_dec_on_empty_poll(void (*submit)(MppCtx, MppApi *), MppApi *api) {
+  dec_empty_poll = submit;
+  dec_poll_api = api;
+}
 static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
-  (void)c;
   if (!p)
     return MPP_NOK;
   *p = NULL;
   if (!atomic_load(&dec_enabled))
     return MPP_NOK;
+  MPP_RET result = atomic_exchange(&dec_next_output_result, MPP_OK);
+  if (result != MPP_OK)
+    return result;
   if (atomic_load(&dec_output_paused))
     return MPP_OK;
   /* MPP decodes nothing of a new size until the caller says it is ready. */
   if (atomic_load(&dec_info_change_unready))
     return MPP_OK;
 
-  if (!atomic_load(&dec_info_change_sent)) {
+  /* Use the same queue snapshot for initial negotiation and consumption.
+   * An input arriving during an empty poll must not skip the size change. */
+  unsigned queued = atomic_load(&dec_queued);
+  if (queued && !atomic_load(&dec_info_change_sent)) {
     int unsent = 0;
-    if (!atomic_load(&dec_queued))
-      return MPP_OK;
     if (atomic_compare_exchange_strong(&dec_info_change_sent, &unsent, 1))
       return dec_report_info_change(p);
   }
 
-  unsigned queued = atomic_load(&dec_queued);
   unsigned next = atomic_load(&dec_outputs);
   if (queued && next < DEC_OUTPUT_PLAN_CAPACITY &&
       atomic_exchange(&dec_size_plan_armed[next], 0)) {
@@ -451,17 +603,20 @@ static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
          !atomic_compare_exchange_weak(&dec_queued, &queued, queued - 1))
     ;
   if (!queued) {
+    if (dec_empty_poll) {
+      void (*submit)(MppCtx, MppApi *) = dec_empty_poll;
+      dec_empty_poll = NULL;
+      submit(c, dec_poll_api);
+    }
     unsigned eos_seen = atomic_load(&dec_eos_seen);
 
-    if (eos_seen && atomic_compare_exchange_strong(&dec_eos_seen,
-            &eos_seen, 0)) {
-      MockFrame *frame = dec_new_frame(-1, 0, 0);
-
-      if (!frame)
+    /* The producer may have queued its last picture and published EOS
+     * since the empty snapshot. Leave both for the next poll in that case. */
+    if (eos_seen && !atomic_load(&dec_queued) &&
+        atomic_compare_exchange_strong(&dec_eos_seen, &eos_seen, 0)) {
+      if (mpp_frame_init(p) != MPP_OK)
         return MPP_NOK;
-      frame->data_output = 0;
-      frame->eos = 1;
-      *p = (MppFrame)frame;
+      ((MockFrame *)*p)->eos = 1;
     }
     return MPP_OK;
   }
@@ -478,6 +633,8 @@ static MPP_RET get_frame_ok(MppCtx c, MppFrame *p) {
   /* Decoder accounting tests use bufferless outputs by default so the decode
    * loop takes its drop path. Delivery tests opt into unique fd-backed output. */
   *p = (MppFrame)dec_new_frame(pts, 0, identity);
+  if (*p)
+    set_output_flags((MockFrame *)*p, ordinal);
   return *p ? MPP_OK : MPP_NOK;
 }
 static MPP_RET put_packet_ok(MppCtx c, MppPacket p) {
@@ -503,18 +660,41 @@ static MPP_RET put_packet_ok(MppCtx c, MppPacket p) {
   packet->sent = 1;
   packet->mpp_owned = packet->has_buffer;
 
-  if (packet->eos)
-    atomic_store(&dec_eos_seen, 1);
-  else if (!packet->extra_data && !atomic_load(&dec_output_suppressed))
+  if (packet->eos) {
+    atomic_fetch_add(&dec_accepted_eos, 1);
+    if (!atomic_load(&dec_swallow_eos))
+      atomic_store(&dec_eos_seen, 1);
+  } else if (!packet->extra_data && !atomic_load(&dec_output_suppressed))
     atomic_fetch_add(&dec_queued, 1);
   return MPP_OK;
 }
 static MPP_RET control(MppCtx c, MpiCmd cmd, MppParam p) {
-  (void)c;
+  MockCfg *active = (MockCfg *)c;
   MPP_RET ret = MPP_OK;
-  if (cmd == MPP_ENC_SET_CFG) {
+  if (cmd == MPP_ENC_GET_CFG) {
+    if (!p)
+      return MPP_NOK;
+    *(MockCfg *)p = *active;
+  } else if (cmd == MPP_ENC_SET_CFG) {
+    MockCfg *settings = (MockCfg *)p;
+    if (!settings)
+      return MPP_NOK;
+    cfg_expand_changes(p);
+    for (unsigned i = 0; i < settings->count; i++) {
+      CfgEntry *entry = &settings->entries[i];
+      if (!entry->changed)
+        continue;
+      CfgEntry *dest = cfg_find(c, entry->key);
+      if (!dest) {
+        if (active->count == G_N_ELEMENTS(active->entries))
+          abort();
+        dest = &active->entries[active->count++];
+      }
+      entry->changed = 0;
+      *dest = *entry;
+    }
     control_counts[0]++;
-    record_enc_cfg((MppEncCfg)p);
+    record_enc_cfg(c);
     pause_if_armed(&enc_control_pause_armed, &enc_control_pause_entered,
                    &enc_control_pause_release);
   } else if (cmd == MPP_ENC_SET_SEI_CFG)
@@ -531,8 +711,14 @@ static MPP_RET control(MppCtx c, MpiCmd cmd, MppParam p) {
   } else if (cmd == MPP_ENC_SET_IDR_FRAME) {
     control_counts[4]++;
     atomic_store(&enc_force_idr_pending, 1);
-  } else if (cmd == MPP_DEC_SET_INFO_CHANGE_READY)
+  } else if (cmd == MPP_DEC_SET_INFO_CHANGE_READY) {
+    if (atomic_exchange(&dec_fail_ready, 0))
+      return MPP_NOK;
     atomic_store(&dec_info_change_unready, 0);
+  } else if (cmd == MPP_DEC_SET_OUTPUT_FORMAT && p) {
+    atomic_store(&dec_requested_format, *(MppFrameFormat *)p);
+    atomic_fetch_add(&dec_format_requests, 1);
+  }
   FILE *f = fopen(
       getenv("MPP_MOCK_LOG") ? getenv("MPP_MOCK_LOG") : "mpp-mock.log", "a");
   if (f) {
@@ -570,7 +756,6 @@ static MockBuffer *enc_buffer_new(const unsigned char *payload, size_t length) {
   return b;
 }
 static MPP_RET encode_put(MppCtx c, MppFrame f) {
-  (void)c;
   unsigned errors = atomic_load(&enc_put_errors_remaining);
   while (errors && !atomic_compare_exchange_weak(&enc_put_errors_remaining,
                                                  &errors, errors - 1))
@@ -589,6 +774,9 @@ static MPP_RET encode_put(MppCtx c, MppFrame f) {
 
   unsigned slot = tail % ENC_PACKET_CAPACITY;
   MockPacket *packet = &enc_packets[slot];
+  /* Dequeue does not release a slot: the consumer still owns the packet. */
+  if (atomic_load(&packet->alive))
+    return MPP_NOK;
   unsigned char default_payload = (unsigned char)(tail + 1);
   static const unsigned char idr_payload[] = {0, 0, 0, 1, 0x65, 0x88};
   int forced_idr = atomic_exchange(&enc_force_idr_pending, 0);
@@ -600,12 +788,15 @@ static MPP_RET encode_put(MppCtx c, MppFrame f) {
   memset(packet, 0, sizeof(*packet));
 
   packet->input_frame = f;
+  packet->omit_input_frame =
+      tail < ENC_PLAN_CAPACITY && enc_plan_omit_input[tail];
+  if (packet->omit_input_frame)
+    packet->pts = mpp_frame_get_pts(f);
   packet->buffer = (MppBuffer)buffer;
   packet->length = forced_idr ? payload_length
                    : (tail < ENC_PLAN_CAPACITY && enc_plan_length_armed[tail])
                        ? enc_plan_length[tail]
                        : ENC_PLAN_DEFAULT_LENGTH;
-  packet->id = tail + 1;
   packet->has_intra_meta =
       forced_idr || (tail < ENC_PLAN_CAPACITY && enc_plan_intra_armed[tail]);
   packet->intra = forced_idr               ? 1
@@ -615,16 +806,31 @@ static MPP_RET encode_put(MppCtx c, MppFrame f) {
   packet->alive = 1;
 
   unsigned geometry_index = atomic_load(&enc_geometry_record_count);
-  if (geometry_index < ENC_PLAN_CAPACITY) {
+  if (geometry_index < ENC_CFG_RECORD_CAPACITY) {
     MockFrame *frame = (MockFrame *)f;
+    enc_pictures[geometry_index] = (MockEncPicture){
+        .width = cfg_read_s32(c, "prep:width"),
+        .height = cfg_read_s32(c, "prep:height"),
+        .hor_stride = cfg_read_s32(c, "prep:hor_stride"),
+        .ver_stride = cfg_read_s32(c, "prep:ver_stride"),
+        .fps_in_num = cfg_read_s32(c, "rc:fps_in_num"),
+        .fps_in_denorm = cfg_read_s32(c, "rc:fps_in_denorm"),
+        .fps_out_num = cfg_read_s32(c, "rc:fps_out_num"),
+        .fps_out_denorm = cfg_read_s32(c, "rc:fps_out_denorm"),
+        .bitrate = cfg_read_s32(c, "rc:bps_target"),
+        .h264_level = cfg_read_s32(c, "h264:level"),
+        .h265_level = cfg_read_s32(c, "h265:level"),
+        .frame_hor_stride = frame->horizontal_stride,
+        .frame_ver_stride = frame->vertical_stride,
+    };
     enc_geometry_records[geometry_index].width = frame->width;
     enc_geometry_records[geometry_index].height = frame->height;
     atomic_store(&enc_geometry_record_count, geometry_index + 1);
   }
 
-  atomic_store(&enc_tail, tail + 1);
   atomic_fetch_add(&enc_queued_packets, 1);
   atomic_fetch_add(&enc_live_packets, 1);
+  atomic_store(&enc_tail, tail + 1);
   return MPP_OK;
 }
 static MPP_RET encode_get(MppCtx c, MppPacket *p) {
@@ -669,9 +875,7 @@ static MPP_RET encode_get(MppCtx c, MppPacket *p) {
   }
 
   MockPacket *packet = &enc_packets[head % ENC_PACKET_CAPACITY];
-  unsigned long long bit = 1ULL << (packet->id - 1);
-  unsigned long long prior = atomic_fetch_or(&enc_dequeue_mask, bit);
-  if (prior & bit)
+  if (atomic_exchange(&packet->dequeued, 1))
     atomic_fetch_add(&enc_duplicate_dequeues, 1);
 
   atomic_store(&enc_head, head + 1);
@@ -847,6 +1051,9 @@ MPP_RET mpp_frame_init(MppFrame *frame) {
 MPP_RET mpp_frame_deinit(MppFrame *frame) {
   if (!frame || !*frame)
     return MPP_NOK;
+  MockFrame *mock = (MockFrame *)*frame;
+  if (mock->buffer)
+    mpp_buffer_put(mock->buffer);
   free(*frame);
   *frame = NULL;
   atomic_fetch_add(&dec_frame_deinits, 1);
@@ -888,6 +1095,10 @@ MppBuffer mpp_frame_get_buffer(const MppFrame frame) {
 void mpp_frame_set_buffer(MppFrame frame, MppBuffer buffer) {
   MockFrame *mock = (MockFrame *)frame;
 
+  if (buffer)
+    mpp_buffer_inc_ref(buffer);
+  if (mock->buffer)
+    mpp_buffer_put(mock->buffer);
   mock->buffer = buffer;
   if (!buffer && mock->data_output && !mock->accounted) {
     mock->accounted = 1;
@@ -912,12 +1123,10 @@ RK_U32 mpp_frame_get_eos(const MppFrame frame) {
   return ((MockFrame *)frame)->eos;
 }
 RK_U32 mpp_frame_get_discard(const MppFrame frame) {
-  (void)frame;
-  return 0;
+  return ((MockFrame *)frame)->discard;
 }
 RK_U32 mpp_frame_get_errinfo(const MppFrame frame) {
-  (void)frame;
-  return 0;
+  return ((MockFrame *)frame)->damaged;
 }
 RK_U32 mpp_frame_get_mode(const MppFrame frame) {
   (void)frame;
@@ -945,6 +1154,8 @@ MppBuffer mpp_packet_get_buffer(const MppPacket packet) {
   atomic_fetch_add(&dec_packet_buffer_queries, 1);
   if (p->sent)
     atomic_fetch_add(&dec_packet_post_send_accesses, 1);
+  if (p->buffer)
+    return p->buffer;
   return p->has_buffer ? (MppBuffer)p : NULL;
 }
 MPP_RET mpp_packet_init(MppPacket *packet, void *data, size_t size) {
@@ -967,13 +1178,18 @@ MPP_RET mpp_packet_init(MppPacket *packet, void *data, size_t size) {
 }
 MPP_RET mpp_packet_init_with_buffer(MppPacket *packet, MppBuffer buffer) {
   MPP_RET ret = mpp_packet_init(packet, NULL, 0);
-  if (!ret && *packet)
-    ((MockPacket *)*packet)->has_buffer = (buffer != NULL);
+  if (!ret && buffer) {
+    mpp_buffer_inc_ref(buffer);
+    ((MockPacket *)*packet)->buffer = buffer;
+    ((MockPacket *)*packet)->has_buffer = 1;
+  }
   return ret;
 }
 void mpp_packet_set_pts(MppPacket packet, RK_S64 pts) {
-  (void)packet;
-  (void)pts;
+  ((MockPacket *)packet)->pts = pts;
+}
+RK_S64 mpp_packet_get_pts(const MppPacket packet) {
+  return ((MockPacket *)packet)->pts;
 }
 void mpp_packet_set_size(MppPacket packet, size_t size) {
   (void)packet;
@@ -1003,7 +1219,6 @@ MPP_RET mpp_packet_deinit(MppPacket *packet) {
     if (!p->alive) {
       atomic_fetch_add(&enc_packet_double_deinits, 1);
     } else {
-      p->alive = 0;
       atomic_fetch_add(&enc_packet_deinits, 1);
       atomic_fetch_sub(&enc_live_packets, 1);
       /* Real MPP returns the packet's buffer to its group here; any reference
@@ -1012,6 +1227,7 @@ MPP_RET mpp_packet_deinit(MppPacket *packet) {
         mpp_buffer_put_with_caller(p->buffer, "mpp_packet_deinit");
         p->buffer = NULL;
       }
+      atomic_store(&p->alive, 0);
     }
     *packet = NULL;
     return MPP_OK;
@@ -1021,8 +1237,15 @@ MPP_RET mpp_packet_deinit(MppPacket *packet) {
       atomic_fetch_add(&dec_double_deinits, 1);
     else if (p->mpp_owned)
       atomic_fetch_add(&dec_wrong_owner_deinits, 1);
-    else
+    else {
       atomic_fetch_add(&dec_packet_deinits, 1);
+      if (p->attached)
+        atomic_fetch_add(&jpeg_released, 1);
+      if (p->buffer) {
+        mpp_buffer_put(p->buffer);
+        p->buffer = NULL;
+      }
+    }
     p->alive = 0;
   }
   *packet = NULL;
@@ -1045,13 +1268,22 @@ MPP_RET mpp_meta_get_s32(MppMeta meta, MppMetaKey key, RK_S32 *val) {
   return MPP_OK;
 }
 MPP_RET mpp_meta_get_frame(MppMeta meta, MppMetaKey key, MppFrame *frame) {
-  (void)key;
   if (!meta || !frame)
+    return MPP_NOK;
+  if (key == KEY_INPUT_FRAME && ((MockPacket *)meta)->omit_input_frame)
     return MPP_NOK;
   *frame = ((MockPacket *)meta)->input_frame;
   return MPP_OK;
 }
 MppMeta mpp_frame_get_meta(const MppFrame frame) { return (MppMeta)frame; }
+MPP_RET mpp_meta_get_packet(MppMeta meta, MppMetaKey key, MppPacket *packet) {
+  if (!meta || key != KEY_INPUT_PACKET || !packet)
+    return MPP_NOK;
+  MockFrame *frame = (MockFrame *)meta;
+  *packet = frame->packet;
+  frame->packet = NULL;
+  return *packet ? MPP_OK : MPP_NOK;
+}
 MPP_RET mpp_meta_set_packet(MppMeta meta, MppMetaKey key, MppPacket packet) {
   (void)key;
   if (!meta)
@@ -1083,21 +1315,34 @@ MPP_RET mpp_task_meta_get_frame(MppTask task, MppMetaKey key, MppFrame *frame) {
 }
 
 MPP_RET mpp_create(MppCtx *ctx, MppApi **mpi) {
-  static int x;
-  *ctx = (MppCtx)&x;
-  memset(&api, 0, sizeof(api));
-  api.size = sizeof(api);
-  api.encode_put_frame = encode_put;
-  api.encode_get_packet = encode_get;
-  api.control = control;
-  api.reset = mock_reset;
-  api.poll = port_ok;
-  api.dequeue = deq_ok;
-  api.enqueue = enq_ok;
-  api.decode_put_packet = put_packet_ok;
-  api.decode_get_frame = get_frame_ok;
-  *mpi = &api;
+  static MppApi api = {
+      .size = sizeof(api), .encode_put_frame = encode_put,
+      .encode_get_packet = encode_get, .control = control, .reset = mock_reset,
+      .poll = port_ok, .dequeue = deq_ok, .enqueue = enq_ok,
+      .decode_put_packet = put_packet_ok, .decode_get_frame = get_frame_ok,
+  };
+  static const CfgEntry defaults[] = {
+      {"prep:width", 1280, NULL, 1, 0}, {"prep:height", 720, NULL, 1, 0},
+      {"prep:hor_stride", 1280, NULL, 1, 0}, {"prep:ver_stride", 720, NULL, 1, 0},
+      {"rc:fps_in_num", 30, NULL, 1, 0}, {"rc:fps_in_denorm", 1, NULL, 1, 0},
+      {"rc:fps_out_num", 30, NULL, 1, 0}, {"rc:fps_out_denorm", 1, NULL, 1, 0},
+      {"rc:fps_in_flex", 0, NULL, 1, 0}, {"rc:fps_out_flex", 0, NULL, 1, 0},
+      {"rc:fps_chg_no_idr", 0, NULL, 1, 0},
+      {"rc:bps_target", 2000000, NULL, 1, 0},
+      {"rc:bps_min", 1500000, NULL, 1, 0}, {"rc:bps_max", 2500000, NULL, 1, 0},
+  };
   atomic_fetch_add(&enc_create_calls, 1);
+  *ctx = NULL;
+  *mpi = NULL;
+  if (atomic_exchange(&fail_next_create, 0))
+    return MPP_NOK;
+  MockCfg *active = calloc(1, sizeof(*active));
+  if (!active)
+    return MPP_NOK;
+  memcpy(active->entries, defaults, sizeof(defaults));
+  active->count = G_N_ELEMENTS(defaults);
+  *ctx = (MppCtx)active;
+  *mpi = &api;
   FILE *f = fopen(
       getenv("MPP_MOCK_LOG") ? getenv("MPP_MOCK_LOG") : "mpp-mock.log", "a");
   if (f) {
@@ -1118,7 +1363,7 @@ MPP_RET mpp_init(MppCtx c, MppCtxType t, MppCodingType coding) {
   return MPP_OK;
 }
 MPP_RET mpp_destroy(MppCtx c) {
-  (void)c;
+  free(c);
   atomic_fetch_add(&enc_destroy_calls, 1);
   return MPP_OK;
 }
@@ -1185,7 +1430,11 @@ int mpp_mock_cfg_get_s32(MppEncCfg c, const char *n) {
   return e ? (int)e->value : INT32_MIN;
 }
 int mpp_mock_last_cfg_s32(const char *n) {
-  return last_cfg ? mpp_mock_cfg_get_s32(last_cfg, n) : INT32_MIN;
+  /* This probe reports explicit writes, not values inherited from GET_CFG. */
+  MockCfg *cfg = cfg_of(last_cfg);
+  CfgEntry *entry = cfg ? cfg_find(last_cfg, n) : NULL;
+  return entry && cfg->written[entry - cfg->entries] ? (int)entry->value
+                                                    : INT32_MIN;
 }
 
 unsigned mpp_mock_enc_cfg_record_count(void) {
@@ -1231,6 +1480,19 @@ int64_t mpp_mock_enc_cfg_record_value(unsigned index, const char *name) {
   }
   enc_cfg_record_release();
   return value;
+}
+void mpp_mock_fail_next_create(void) { atomic_store(&fail_next_create, 1); }
+int mpp_mock_enc_picture(unsigned index, MockEncPicture *picture) {
+  if (!picture || index >= atomic_load(&enc_geometry_record_count))
+    return 0;
+  *picture = enc_pictures[index];
+  return 1;
+}
+unsigned mpp_mock_enc_rejected_writes(const char *key) {
+  for (unsigned i = 0; i < enc_cfg_rejected_count; i++)
+    if (!strcmp(enc_cfg_rejected_keys[i], key))
+      return atomic_load(&enc_cfg_rejections[i]);
+  return 0;
 }
 void mpp_mock_enc_cfg_reject_key(const char *key) {
   if (enc_cfg_rejected_count >= ENC_CFG_REJECT_CAPACITY)
@@ -1326,6 +1588,12 @@ void mpp_mock_enc_set_empty_polls_between_packets(unsigned count) {
 unsigned mpp_mock_enc_gap_empty_polls(void) {
   return atomic_load(&enc_gap_empty_polls);
 }
+/* The pinned MPP copies the input's PTS to its packet before encoding, but
+ * attaches KEY_INPUT_FRAME only after a successful encode. */
+void mpp_mock_enc_omit_input_frame(unsigned ordinal) {
+  if (ordinal < ENC_PLAN_CAPACITY)
+    enc_plan_omit_input[ordinal] = 1;
+}
 /* An MPP rate-controller drop is a zero-length packet that still carries its
  * MppBuffer, so the backing buffer is deliberately left intact here. */
 void mpp_mock_enc_set_packet_length(unsigned ordinal, size_t length) {
@@ -1401,6 +1669,12 @@ unsigned mpp_mock_buffer_ref_count(MppBuffer buffer) {
  * that forgets cannot carry an arena into the next one. */
 void mpp_mock_dec_release_packets(void) {
   atomic_store(&dec_output_buffers_enabled, 0);
+  /* Teardown reclamation must not count as a release by the element. */
+  while (!g_queue_is_empty(&jpeg_finished)) {
+    MockTask *task = g_queue_pop_head(&jpeg_finished);
+    mpp_frame_deinit(&task->frame);
+    g_free(task);
+  }
   while (dec_output_buffers) {
     MockBuffer *buffer = dec_output_buffers;
     dec_output_buffers = buffer->dec_next;
@@ -1410,6 +1684,8 @@ void mpp_mock_dec_release_packets(void) {
   while (packet_allocs) {
     MockPacket *packet = packet_allocs;
     packet_allocs = packet->next;
+    if (packet->buffer)
+      mpp_buffer_put(packet->buffer);
     free(packet);
     atomic_fetch_sub(&dec_arena_packets, 1);
   }
@@ -1420,7 +1696,20 @@ unsigned mpp_mock_dec_live_packets(void) {
   return atomic_load(&dec_arena_packets);
 }
 void mpp_mock_dec_arm(unsigned width, unsigned height) {
+  mpp_mock_dec_on_empty_poll(NULL, NULL);
   mpp_mock_dec_release_packets();
+  atomic_store(&dec_pitch, 0);
+  atomic_store(&dec_plane_height, 0);
+  atomic_store(&dec_accepted_eos, 0);
+  atomic_store(&dec_swallow_eos, 0);
+  atomic_store(&dec_fail_ready, 0);
+  atomic_store(&dec_next_output_result, MPP_OK);
+  atomic_store(&dec_format_requests, 0);
+  atomic_store(&dec_requested_format, MPP_FMT_BUTT);
+  atomic_store(&jpeg_reject_input, 0);
+  atomic_store(&jpeg_fail_conversion, 0);
+  atomic_store(&jpeg_attached, 0);
+  atomic_store(&jpeg_released, 0);
   dec_width = (RK_U32)width;
   dec_height = (RK_U32)height;
   atomic_store(&dec_frame_format, MPP_FMT_YUV420SP);
@@ -1452,6 +1741,7 @@ void mpp_mock_dec_arm(unsigned width, unsigned height) {
   atomic_store(&dec_glist_free_calls, 0);
   atomic_store(&dec_stale_pts, 1);
   for (unsigned i = 0; i < DEC_OUTPUT_PLAN_CAPACITY; i++) {
+    atomic_store(&dec_flags[i], 0);
     atomic_store(&dec_output_plan_armed[i], 0);
     dec_output_plan_pts[i] = 0;
     dec_output_plan_identity[i] = 0;
@@ -1519,6 +1809,38 @@ void mpp_mock_dec_set_output_buffers(int enabled) {
 }
 void mpp_mock_dec_set_frame_format(MppFrameFormat format) {
   atomic_store(&dec_frame_format, format);
+}
+void mpp_mock_dec_set_strides(unsigned pitch, unsigned plane_height) {
+  atomic_store(&dec_pitch, pitch);
+  atomic_store(&dec_plane_height, plane_height);
+}
+void mpp_mock_dec_swallow_eos(int enabled) {
+  atomic_store(&dec_swallow_eos, !!enabled);
+}
+unsigned mpp_mock_dec_accepted_eos(void) { return atomic_load(&dec_accepted_eos); }
+void mpp_mock_dec_plan_flags(unsigned ordinal, int damaged, int discard, int eos) {
+  if (ordinal >= DEC_OUTPUT_PLAN_CAPACITY)
+    abort();
+  atomic_store(&dec_flags[ordinal], (damaged ? DAMAGED : 0) |
+               (discard ? DISCARD : 0) | (eos ? EOS : 0));
+}
+void mpp_mock_dec_fail_next_ready(void) { atomic_store(&dec_fail_ready, 1); }
+void mpp_mock_dec_set_next_output_result(MPP_RET result) {
+  atomic_store(&dec_next_output_result, result);
+}
+unsigned mpp_mock_dec_format_requests(void) {
+  return atomic_load(&dec_format_requests);
+}
+MppFrameFormat mpp_mock_dec_requested_format(void) {
+  return (MppFrameFormat)atomic_load(&dec_requested_format);
+}
+void mpp_mock_jpeg_reject_input(int enabled) {
+  atomic_store(&jpeg_reject_input, !!enabled);
+}
+unsigned mpp_mock_jpeg_attached(void) { return atomic_load(&jpeg_attached); }
+unsigned mpp_mock_jpeg_released(void) { return atomic_load(&jpeg_released); }
+void mpp_mock_jpeg_fail_next_conversion(void) {
+  atomic_store(&jpeg_fail_conversion, 1);
 }
 void mpp_mock_dec_set_color_range(MppFrameColorRange range) {
   atomic_store(&dec_color_range, range);
@@ -1605,6 +1927,9 @@ unsigned mpp_mock_jpeg_input_dequeue_calls(void) {
   return atomic_load(&jpeg_input_dequeue_calls);
 }
 void mpp_mock_reset(void) {
+  atomic_store(&fail_next_create, 0);
+  for (unsigned i = 0; i < ENC_CFG_REJECT_CAPACITY; i++)
+    atomic_store(&enc_cfg_rejections[i], 0);
   memset(control_counts, 0, sizeof(control_counts));
   last_cfg = NULL;
   enc_cfg_record_acquire();
@@ -1632,7 +1957,6 @@ void mpp_mock_reset(void) {
   atomic_store(&enc_queued_packets, 0);
   atomic_store(&enc_dequeued_packets, 0);
   atomic_store(&enc_duplicate_dequeues, 0);
-  atomic_store(&enc_dequeue_mask, 0);
   atomic_store(&enc_reset_generation, 0);
   for (unsigned i = 0; i < ENC_RESET_GENERATIONS; i++)
     atomic_store(&enc_empty_polls_by_generation[i], 0);
@@ -1663,6 +1987,7 @@ void mpp_mock_reset(void) {
   atomic_store(&buffer_unmappable_handed_out, 0);
   memset(enc_plan_length, 0, sizeof(enc_plan_length));
   memset(enc_plan_length_armed, 0, sizeof(enc_plan_length_armed));
+  memset(enc_plan_omit_input, 0, sizeof(enc_plan_omit_input));
   memset(enc_plan_intra, 0, sizeof(enc_plan_intra));
   memset(enc_plan_intra_armed, 0, sizeof(enc_plan_intra_armed));
   mpp_mock_dec_disarm();
@@ -1676,6 +2001,8 @@ int c_RkRgaBlit(void *src, void *dst, void *src1) {
   (void)src;
   (void)dst;
   (void)src1;
+  if (atomic_exchange(&jpeg_fail_conversion, 0))
+    return -1;
   return atomic_load(&mock_rga_enabled) ? 0 : -1;
 }
 void mpp_mock_rga_set_enabled(int enabled) {

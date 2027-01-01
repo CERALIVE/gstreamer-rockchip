@@ -32,8 +32,9 @@
 #define GST_MPP_JPEG_DEC(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), \
     GST_TYPE_MPP_JPEG_DEC, GstMppJpegDec))
 
-#define MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US (100 * 1000)
 #define MPP_JPEG_DEC_DRAIN_POLL_MS 10
+/* The driver itself gives up on a stuck picture after about 500 ms. */
+#define MPP_JPEG_DEC_STOP_NO_PROGRESS_US G_USEC_PER_SEC
 
 #define GST_CAT_DEFAULT mpp_jpeg_dec_debug
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
@@ -49,10 +50,18 @@ struct _GstMppJpegDec
   MppBufferGroup input_group;
 
   MppPacket eos_packet;
+
+  /* Frames MPP still has to return, with the input packet to release with
+   * each (none for EOS). The retired ones were sent before the last reset. */
+  GHashTable *pending;
+  GHashTable *retired;
 };
 
 #define parent_class gst_mpp_jpeg_dec_parent_class
 G_DEFINE_TYPE (GstMppJpegDec, gst_mpp_jpeg_dec, GST_TYPE_MPP_DEC);
+
+static MppFrame gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder,
+    gint timeout_ms);
 
 /* Default output format is auto */
 static GstVideoFormat DEFAULT_PROP_FORMAT = GST_VIDEO_FORMAT_UNKNOWN;
@@ -207,10 +216,37 @@ gst_mpp_jpeg_dec_start (GstVideoDecoder * decoder)
   }
 
   mppdec->mpp_type = MPP_VIDEO_CodingMJPEG;
+  self->pending = g_hash_table_new (NULL, NULL);
+  self->retired = g_hash_table_new (NULL, NULL);
 
   GST_DEBUG_OBJECT (self, "started");
 
   return TRUE;
+}
+
+/* Destroying the context joins MPP's JPEG worker, which can be waiting for its
+ * only output slot. The final reset stopped input and output and retired all
+ * frames, so polling only gives them back. */
+static void
+gst_mpp_jpeg_dec_discard_output (GstVideoDecoder * decoder)
+{
+  GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
+  guint left = 0;
+  gint64 since = 0;
+
+  while (g_hash_table_size (self->retired)) {
+    if (g_hash_table_size (self->retired) != left) {
+      left = g_hash_table_size (self->retired);
+      since = g_get_monotonic_time ();
+    } else if (g_get_monotonic_time () - since >=
+        MPP_JPEG_DEC_STOP_NO_PROGRESS_US) {
+      GST_WARNING_OBJECT (self, "MPP kept %u frames", left);
+      break;
+    }
+    gst_mpp_jpeg_dec_poll_mpp_frame (decoder, MPP_JPEG_DEC_DRAIN_POLL_MS);
+    /* A failing poll returns at once. */
+    g_usleep (1000);
+  }
 }
 
 static gboolean
@@ -218,11 +254,23 @@ gst_mpp_jpeg_dec_stop (GstVideoDecoder * decoder)
 {
   GstVideoDecoderClass *pclass = GST_VIDEO_DECODER_CLASS (parent_class);
   GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
+  GHashTableIter iter;
+  MppPacket packet;
 
   GST_DEBUG_OBJECT (self, "stopping");
 
+  gst_mpp_jpeg_dec_discard_output (decoder);
   pclass->stop (decoder);
 
+  /* Only context destruction fences pictures that never came back. MPP
+   * frees their frame shells, not the buffered packets in their metadata. */
+  g_hash_table_iter_init (&iter, self->retired);
+  while (g_hash_table_iter_next (&iter, NULL, &packet)) {
+    if (packet)
+      mpp_packet_deinit (&packet);
+  }
+  g_hash_table_unref (self->retired);
+  g_hash_table_unref (self->pending);
   mpp_packet_deinit (&self->eos_packet);
   mpp_buffer_group_put (self->input_group);
 
@@ -305,7 +353,10 @@ gst_mpp_jpeg_dec_set_format (GstVideoDecoder * decoder,
       src_format = pp_format;
   }
 
-  if (dst_format != src_format || dst_width != width || dst_height != height) {
+  /* Rotation and crop are added when the first direct picture arrives. */
+  mppdec->convert = dst_format != src_format ||
+      dst_width != width || dst_height != height;
+  if (mppdec->convert) {
     if (!gst_mpp_use_rga ()) {
       GST_ELEMENT_ERROR (self, CORE, NEGOTIATION,
           ("no 2D converter available for %s",
@@ -319,7 +370,6 @@ gst_mpp_jpeg_dec_set_format (GstVideoDecoder * decoder,
         gst_mpp_video_format_to_string (src_format), width, height,
         gst_mpp_video_format_to_string (dst_format), dst_width, dst_height);
 
-    mppdec->convert = TRUE;
     align = 0;
   }
 
@@ -372,6 +422,27 @@ gst_mpp_jpeg_dec_is_poll_timeout (MPP_RET ret, gint timeout_ms)
 }
 
 static MPP_RET
+gst_mpp_jpeg_dec_submit (GstMppJpegDec * self, MppTask mtask, MppFrame mframe,
+    MppPacket mpkt)
+{
+  GstMppDec *mppdec = GST_MPP_DEC (self);
+  MPP_RET ret;
+
+  /* The output task can see the frame before enqueue even returns. */
+  GST_OBJECT_LOCK (self);
+  g_hash_table_insert (self->pending, mframe, mpkt);
+  GST_OBJECT_UNLOCK (self);
+
+  ret = mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask);
+  if (ret != MPP_OK) {
+    GST_OBJECT_LOCK (self);
+    g_hash_table_remove (self->pending, mframe);
+    GST_OBJECT_UNLOCK (self);
+  }
+  return ret;
+}
+
+static MPP_RET
 gst_mpp_jpeg_dec_send_mpp_packet (GstVideoDecoder * decoder,
     MppPacket mpkt, gint timeout_ms)
 {
@@ -410,7 +481,7 @@ gst_mpp_jpeg_dec_send_mpp_packet (GstVideoDecoder * decoder,
 
   mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, mframe);
 
-  if (mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask))
+  if (gst_mpp_jpeg_dec_submit (self, mtask, mframe, mpkt))
     goto error;
 
   return MPP_OK;
@@ -431,33 +502,66 @@ error:
 static MppFrame
 gst_mpp_jpeg_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
 {
+  GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
+  gint generation = g_atomic_int_get (&mppdec->reset_generation);
   MppPacket mpkt = NULL;
   MppTask mtask = NULL;
   MppFrame mframe = NULL;
   MppMeta meta;
+  MPP_RET ret;
+  gboolean stale;
 
-  if (mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_OUTPUT, timeout_ms))
-    return NULL;
+  ret = mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_OUTPUT, timeout_ms);
+  if (ret == MPP_OK)
+    ret = mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, &mtask);
 
-  mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, &mtask);
-  if (!mtask)
+  /* MPP_NOK means that nothing is queued. Dequeue says so when something
+   * else, such as a reset, woke the poll. */
+  if (ret == MPP_NOK || ret == MPP_ERR_TIMEOUT || (ret == MPP_OK && !mtask))
     return NULL;
+  if (ret != MPP_OK)
+    goto failed;
 
   mpp_task_meta_get_frame (mtask, KEY_OUTPUT_FRAME, &mframe);
-  if (!mframe) {
-    mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
-    return NULL;
-  }
+  ret = mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
+  if (!mframe)
+    goto failed;
 
   meta = mpp_frame_get_meta (mframe);
   mpp_meta_get_packet (meta, KEY_INPUT_PACKET, &mpkt);
+  GST_OBJECT_LOCK (self);
+  stale = !g_hash_table_remove (self->pending, mframe);
+  if (stale)
+    g_hash_table_remove (self->retired, mframe);
+  GST_OBJECT_UNLOCK (self);
   if (mpkt)
     mpp_packet_deinit (&mpkt);
 
-  mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_OUTPUT, mtask);
+  if (stale || ret != MPP_OK)
+    mpp_frame_deinit (&mframe);
+  if (ret == MPP_OK)
+    return mframe;
 
-  return mframe;
+failed:
+  gst_mpp_dec_output_failed (decoder, generation, ret);
+  return NULL;
+}
+
+/* MPP's reset does not take back what its JPEG worker already has. The output
+ * task is not running and the decoder lock keeps new input out. */
+static void
+gst_mpp_jpeg_dec_retire_output (GstVideoDecoder * decoder)
+{
+  GstMppJpegDec *self = GST_MPP_JPEG_DEC (decoder);
+  GHashTableIter iter;
+  gpointer frame, packet;
+
+  g_hash_table_iter_init (&iter, self->pending);
+  while (g_hash_table_iter_next (&iter, &frame, &packet)) {
+    g_hash_table_insert (self->retired, frame, packet);
+    g_hash_table_iter_remove (&iter);
+  }
 }
 
 static gboolean
@@ -469,20 +573,23 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   MppFrame mframe = NULL;
   MppTask mtask = NULL;
   MPP_RET ret;
-  gint reset_generation;
-  gint64 deadline;
+  gint reset_generation = mppdec->drain_generation;
 
   if (!drain)
     return FALSE;
 
   GST_DEBUG_OBJECT (self, "sending EOS");
 
-  reset_generation = g_atomic_int_get (&mppdec->reset_generation);
-  deadline = g_get_monotonic_time () + MPP_JPEG_DEC_DRAIN_NO_PROGRESS_US;
+  if (reset_generation != g_atomic_int_get (&mppdec->reset_generation) ||
+      gst_mpp_dec_sink_flushing (decoder))
+    goto cancelled;
+  /* The last picture may still own the input slot needed for EOS. */
+  gst_mpp_dec_drain_stalled (mppdec);
   do {
     ret = mppdec->mpi->poll (mppdec->mpp_ctx, MPP_PORT_INPUT,
         MPP_JPEG_DEC_DRAIN_POLL_MS);
-    if (g_atomic_int_get (&mppdec->reset_generation) != reset_generation) {
+    if (g_atomic_int_get (&mppdec->reset_generation) != reset_generation ||
+        gst_mpp_dec_sink_flushing (decoder)) {
       GST_DEBUG_OBJECT (self, "JPEG drain cancelled by reset");
       goto cancelled;
     }
@@ -490,11 +597,12 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
       break;
     if (!gst_mpp_jpeg_dec_is_poll_timeout (ret, MPP_JPEG_DEC_DRAIN_POLL_MS))
       goto error;
-  } while (g_get_monotonic_time () < deadline);
+  } while (!gst_mpp_dec_drain_stalled (mppdec));
 
   if (ret != MPP_OK) {
-    GST_WARNING_OBJECT (self, "timed out waiting for JPEG input capacity");
-    goto error;
+    *shutdown_result = gst_mpp_dec_drain_failed (decoder,
+        "timed out waiting for JPEG input capacity");
+    return FALSE;
   }
 
   ret = mppdec->mpi->dequeue (mppdec->mpp_ctx, MPP_PORT_INPUT, &mtask);
@@ -511,7 +619,9 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 
   mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, mframe);
 
-  if (mppdec->mpi->enqueue (mppdec->mpp_ctx, MPP_PORT_INPUT, mtask))
+  if (reset_generation != g_atomic_int_get (&mppdec->reset_generation))
+    goto cancelled;
+  if (gst_mpp_jpeg_dec_submit (self, mtask, mframe, NULL))
     goto error;
 
   return TRUE;
@@ -519,8 +629,11 @@ gst_mpp_jpeg_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
 error:
   *shutdown_result = GST_FLOW_ERROR;
   GST_WARNING_OBJECT (self, "failed to send EOS");
+  goto cleanup;
 
 cancelled:
+  *shutdown_result = GST_FLOW_FLUSHING;
+cleanup:
   if (mtask) {
     mpp_task_meta_set_packet (mtask, KEY_INPUT_PACKET, NULL);
     mpp_task_meta_set_frame (mtask, KEY_OUTPUT_FRAME, NULL);
@@ -617,6 +730,7 @@ gst_mpp_jpeg_dec_class_init (GstMppJpegDecClass * klass)
       GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_send_mpp_packet);
   pclass->poll_mpp_frame = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_poll_mpp_frame);
   pclass->shutdown = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_shutdown);
+  pclass->retire_output = GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_retire_output);
 
   gobject_class->set_property =
       GST_DEBUG_FUNCPTR (gst_mpp_jpeg_dec_set_property);

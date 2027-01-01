@@ -1,4 +1,5 @@
 #include "config.h"
+#include "mock_mpp.h"
 
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
@@ -81,7 +82,7 @@ typedef struct {
   atomic_int started;
   atomic_int done;
   gboolean result;
-} FlushStart;
+} FlushRequest;
 
 /* gst_mpp_enc_handle_frame() only queues the frame and broadcasts; the
  * mpp_frame_set_buffer() call happens later on the encoder's srcpad task
@@ -135,14 +136,25 @@ static gpointer push_blocked_frame(gpointer data) {
   return NULL;
 }
 
-static gpointer send_flush_start(gpointer data) {
-  FlushStart *flush = data;
+/* Exercise reset ordering without FLUSH_START waking the push first. */
+static gpointer flush_encoder(gpointer data) {
+  FlushRequest *flush = data;
   GstVideoEncoder *encoder = GST_VIDEO_ENCODER(flush->harness->element);
   GstVideoEncoderClass *klass = GST_VIDEO_ENCODER_GET_CLASS(encoder);
   atomic_store(&flush->started, 1);
   GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
   flush->result = klass->flush(encoder);
   GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+  atomic_store(&flush->done, 1);
+  return NULL;
+}
+
+static gpointer send_flush_events(gpointer data) {
+  FlushRequest *flush = data;
+  atomic_store(&flush->started, 1);
+  flush->result =
+      gst_harness_push_event(flush->harness, gst_event_new_flush_start()) &&
+      gst_harness_push_event(flush->harness, gst_event_new_flush_stop(TRUE));
   atomic_store(&flush->done, 1);
   return NULL;
 }
@@ -370,7 +382,7 @@ static void check_rc_drop_is_not_pushed(gboolean zero_copy_pkt) {
 
   GstHarness *h = gst_harness_new("mpph264enc");
   fail_unless(h != NULL);
-  g_object_set(h->element, "bitrate", 500, "rc-mode", 1, "zero-copy-pkt",
+  g_object_set(h->element, "bitrate", 500, "rc-mode", 1, "drop-mode", 1, "zero-copy-pkt",
                zero_copy_pkt, NULL);
   GstBus *bus = gst_bus_new();
   gst_element_set_bus(h->element, bus);
@@ -544,7 +556,7 @@ GST_START_TEST(test_missing_oldest_frame_drops_rc_packet_safely) {
 }
 GST_END_TEST
 
-GST_START_TEST(test_flush_wakes_pending_full_frame) {
+static void check_pending_full_flush(GThreadFunc flush_func) {
   const guint max_pending = 4;
   const gint64 wake_deadline_us = G_USEC_PER_SEC;
   mpp_mock_reset();
@@ -573,19 +585,31 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
   fail_unless(wait_for_atomic(&push.started, G_USEC_PER_SEC),
               "extra push thread did not start");
 
+  /* The frame is listed before handle_frame takes the encoder mutex. Once
+   * converted, it releases the stream lock at the pending-full wait. */
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER(h->element);
   gint64 frame_deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
-  while (encoder_frame_count(h->element) < max_pending + 1 &&
-         g_get_monotonic_time() < frame_deadline)
-    g_usleep(1000);
+  gboolean converted = FALSE;
+  do {
+    GST_VIDEO_ENCODER_STREAM_LOCK(encoder);
+    GstVideoCodecFrame *frame = gst_video_encoder_get_frame(encoder, max_pending);
+    if (frame) {
+      converted = frame->output_buffer != NULL;
+      gst_video_codec_frame_unref(frame);
+    }
+    GST_VIDEO_ENCODER_STREAM_UNLOCK(encoder);
+    if (!converted)
+      g_usleep(1000);
+  } while (!converted && g_get_monotonic_time() < frame_deadline);
+  fail_unless(converted, "extra frame did not reach the pending-full wait");
   fail_unless_equals_int(encoder_frame_count(h->element), max_pending + 1);
   fail_unless(!atomic_load(&push.done),
               "extra frame did not block at the pending-full wait");
   fail_unless_equals_int(mpp_mock_enc_queue_depth(), max_pending);
 
   alarm(10);
-  FlushStart flush = {.harness = h, .result = FALSE};
-  GThread *flush_thread =
-      g_thread_new("flush-start", send_flush_start, &flush);
+  FlushRequest flush = {.harness = h, .result = FALSE};
+  GThread *flush_thread = g_thread_new("pending-full-flush", flush_func, &flush);
   gboolean flush_started = wait_for_atomic(&flush.started, G_USEC_PER_SEC);
   gint64 wake_started = g_get_monotonic_time();
   gboolean push_woke =
@@ -614,7 +638,7 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
   fail_unless(push_woke,
               "pending-full frame missed the flush wake deadline");
   fail_unless(flush_finished,
-              "flush-start did not complete before the outer deadline");
+              "flush did not complete before the outer deadline");
   fail_unless_equals_int(push.result, GST_FLOW_FLUSHING);
   fail_unless(flush.result);
   g_print("pending-full flush wake: latency=%" G_GINT64_FORMAT
@@ -622,6 +646,15 @@ GST_START_TEST(test_flush_wakes_pending_full_frame) {
           wake_elapsed, mpp_mock_enc_queued_packets());
 
   gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_flush_wakes_pending_full_frame) {
+  check_pending_full_flush(flush_encoder);
+}
+GST_END_TEST
+
+GST_START_TEST(test_flush_events_wake_pending_full_frame) {
+  check_pending_full_flush(send_flush_events);
 }
 GST_END_TEST
 
@@ -1222,6 +1255,7 @@ GST_START_TEST(test_jpeg_caps_with_harness) {
   gst_caps_unref(caps);
   gst_object_unref(src);
   gst_harness_teardown(h);
+  gst_object_unref(e);
 }
 GST_END_TEST
 GST_START_TEST(test_video_decoder_caps_truth) {
@@ -1443,6 +1477,36 @@ static GstHarness *start_level_harness(const char *factory, const char *caps,
   return h;
 }
 
+static void check_h264_peer(const char *profile, const char *expected) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "profile", profile);
+  g_object_set(h->element, "zero-copy-pkt", FALSE, NULL);
+  gchar *caps = g_strdup_printf("video/x-h264,profile=%s", expected);
+  gst_harness_set_sink_caps_str(h, caps);
+  g_free(caps);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=320,height=240,framerate=30/1");
+  assert_src_caps_string(h, "profile", expected);
+  fail_unless_equals_int(push_encoder_frame(h, 0), GST_FLOW_OK);
+  GstBuffer *out = gst_harness_pull(h);
+  fail_unless(out != NULL);
+  gst_buffer_unref(out);
+  gst_harness_teardown(h);
+}
+
+GST_START_TEST(test_h264_strict_profile_peers) {
+  check_h264_peer("high", "high");
+  check_h264_peer("main", "main");
+}
+GST_END_TEST
+
+GST_START_TEST(test_h264_baseline_matches_constrained_peer) {
+  check_h264_peer("baseline", "constrained-baseline");
+}
+GST_END_TEST
+
 /* 1920x1088 is 8160 macroblocks, inside level 4's 8192 frame-size limit, so
  * MPP's own correction (h264e_sps.c tests max_MBs and nothing else) leaves the
  * level alone -- while 60fps of them is 489600 MB/s against level 4's 245760
@@ -1641,6 +1705,32 @@ GST_START_TEST(test_h265_level_uses_the_exact_fractional_frame_rate) {
 }
 GST_END_TEST
 
+GST_START_TEST(test_h265_level_counts_coded_samples_and_axis_limits) {
+  static const struct {
+    const char *caps;
+    int level;
+    const char *label;
+  } cases[] = {
+      /* 1920x1082 fits level 4 at 32.1 fps, but 1920x1088 does not. */
+      {"width=1920,height=1082,framerate=321/10", 123, "4.1"},
+      {"width=1922,height=1158,framerate=30/1", 150, "5"},
+      {"width=4608,height=480,framerate=30/1", 150, "5"},
+      {"width=480,height=4608,framerate=30/1", 150, "5"},
+      {"width=2048,height=1086,framerate=30/1", 120, "4"},
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    mpp_mock_reset();
+    gchar *caps = g_strconcat("video/x-raw,format=NV12,", cases[i].caps, NULL);
+    GstHarness *h = start_level_harness("mpph265enc", caps, 8000000);
+    g_free(caps);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("h265:level"), cases[i].level);
+    assert_src_caps_string(h, "level", cases[i].label);
+    assert_src_caps_string(h, "tier", "main");
+    gst_harness_teardown(h);
+  }
+}
+GST_END_TEST
+
 /* There is nothing to raise to when the stream is outside every level, and
  * clamping to the highest would publish a level the bitstream is known to
  * exceed -- the exact lie this validation exists to remove. Level 6.2 tops out
@@ -1796,6 +1886,123 @@ static void push_sized_frame(GstHarness *h, guint index, gsize size,
   fail_unless_equals_int(gst_harness_push(h, frame), GST_FLOW_OK);
 }
 
+GST_START_TEST(test_h264_default_level_matrix) {
+  static const struct {
+    int width, height;
+    int level[2];
+    const char *label[2];
+  } cases[] = {
+      {640, 360, {40, 40}, {"4", "4"}},
+      {1280, 720, {40, 40}, {"4", "4"}},
+      {1920, 1080, {40, 42}, {"4", "4.2"}},
+      {1080, 1920, {40, 42}, {"4", "4.2"}},
+      {2560, 1440, {50, 51}, {"5", "5.1"}},
+      {3840, 2160, {51, 52}, {"5.1", "5.2"}},
+  };
+
+  for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+    for (int j = 0; j < 2; j++) {
+      mpp_mock_reset();
+      GstHarness *h = gst_harness_new("mpph264enc");
+      fail_unless(h != NULL);
+      int fps = j ? 60 : 30;
+      gchar *caps = g_strdup_printf(
+          "video/x-raw,format=NV12,width=%d,height=%d,framerate=%d/1",
+          cases[i].width, cases[i].height, fps);
+      gst_harness_set_src_caps_str(h, caps);
+      g_free(caps);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:profile"), 100);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"),
+                             cases[i].level[j]);
+      fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"),
+                             cases[i].width * cases[i].height / 8 * fps);
+      assert_src_caps_string(h, "level", cases[i].label[j]);
+      gst_harness_teardown(h);
+    }
+  }
+}
+GST_END_TEST
+
+static guint take_caps_events(GstHarness *h) {
+  guint count = 0;
+  GstEvent *event;
+  while ((event = gst_harness_try_pull_event(h))) {
+    if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS)
+      count++;
+    gst_event_unref(event);
+  }
+  return count;
+}
+
+static void check_auto_axis(int width, int height, int level, const char *label) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "profile", "baseline");
+  gst_util_set_object_arg(G_OBJECT(h->element), "level", "auto");
+  g_object_set(h->element, "bitrate", 1500000, NULL);
+  gchar *caps = g_strdup_printf(
+      "video/x-raw,format=NV12,width=%d,height=%d,framerate=30/1", width, height);
+  gst_harness_set_src_caps_str(h, caps);
+  g_free(caps);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), level);
+  assert_src_caps_string(h, "level", label);
+  gst_harness_teardown(h);
+}
+
+/* Level 3 allows 113 macroblocks per axis. Two extra pixels require 114. */
+GST_START_TEST(test_h264_auto_level_checks_coded_width) {
+  check_auto_axis(1920, 128, 31, "3.1");
+  check_auto_axis(1808, 128, 30, "3");
+  check_auto_axis(1810, 128, 31, "3.1");
+}
+GST_END_TEST
+
+GST_START_TEST(test_h264_auto_level_checks_coded_height) {
+  check_auto_axis(128, 1920, 31, "3.1");
+  check_auto_axis(128, 1808, 30, "3");
+  check_auto_axis(128, 1810, 31, "3.1");
+}
+GST_END_TEST
+
+GST_START_TEST(test_h264_auto_level_only_rises_until_new_format) {
+  mpp_mock_reset();
+  GstHarness *h = gst_harness_new("mpph264enc");
+  fail_unless(h != NULL);
+  gst_util_set_object_arg(G_OBJECT(h->element), "level", "auto");
+  g_object_set(h->element, "zero-copy-pkt", FALSE, "bitrate", 1500000, NULL);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=640,height=360,framerate=60/1");
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 31);
+  assert_src_caps_string(h, "level", "3.1");
+  fail_unless_equals_int(take_caps_events(h), 1);
+
+  for (guint i = 0; i < 10; i++) {
+    guint target = 2000000 + i * 100000;
+    g_object_set(h->element, "bitrate", target, NULL);
+    push_sized_frame(h, i, 640 * 360 * 3 / 2, 60);
+    fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"), target);
+  }
+  fail_unless_equals_int(take_caps_events(h), 0);
+  g_object_set(h->element, "bitrate", 30000000, NULL);
+  push_sized_frame(h, 10, 640 * 360 * 3 / 2, 60);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 41);
+  assert_src_caps_string(h, "level", "4.1");
+  fail_unless_equals_int(take_caps_events(h), 1);
+  g_object_set(h->element, "bitrate", 1500000, NULL);
+  push_sized_frame(h, 11, 640 * 360 * 3 / 2, 60);
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 41);
+  assert_src_caps_string(h, "level", "4.1");
+  fail_unless_equals_int(take_caps_events(h), 0);
+
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=640,height=360,framerate=30/1");
+  fail_unless_equals_int(mpp_mock_last_cfg_s32("h264:level"), 30);
+  assert_src_caps_string(h, "level", "3");
+  gst_harness_teardown(h);
+}
+GST_END_TEST
+
 GST_START_TEST(test_auto_bitrate_recomputes_for_new_output_geometry) {
   mpp_mock_reset();
   GstHarness *h =
@@ -1896,8 +2103,8 @@ GST_START_TEST(test_auto_bitrate_recomputes_for_runtime_resolution_property) {
 
   /* The rescale itself needs real RGA hardware, so these pushes are expected to
    * fail downstream of the config work; the assertion is on what reached MPP,
-   * not on the flow return. The first frame runs apply_pending_resolution, the
-   * second is when the re-derived config is applied. */
+   * not on the flow return. The first frame applies the new config and
+   * later pushes must keep it. */
   for (guint i = 1; i < 4; i++) {
     GstBuffer *frame = gst_buffer_new_allocate(NULL, 115200, NULL);
     fail_unless(frame != NULL);
@@ -1911,6 +2118,42 @@ GST_START_TEST(test_auto_bitrate_recomputes_for_runtime_resolution_property) {
   fail_unless_equals_int(mpp_mock_last_cfg_s32("rc:bps_target"),
                          160 * 120 / 8 * 30);
   gst_harness_teardown(h);
+}
+GST_END_TEST
+
+static void check_first_resized_picture(const char *factory, gboolean avc) {
+  mpp_mock_reset();
+  mpp_mock_rga_set_enabled(TRUE);
+  GstHarness *h = gst_harness_new(factory);
+  fail_unless(h != NULL);
+  g_object_set(h->element, "width", 1280, "height", 720, "zero-copy-pkt",
+               FALSE, NULL);
+  gst_harness_set_src_caps_str(
+      h, "video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1");
+  for (guint i = 0; i < 2; i++) {
+    if (i)
+      g_object_set(h->element, "width", 1920, "height", 1080, NULL);
+    push_sized_frame(h, i, 1920 * 1080 * 3 / 2, 60);
+    GstBuffer *out = gst_harness_pull(h);
+    fail_unless(out != NULL);
+    gst_buffer_unref(out);
+    MockEncPicture pic;
+    fail_unless(mpp_mock_enc_picture(i, &pic));
+    fail_unless_equals_int(pic.width, i ? 1920 : 1280);
+    fail_unless_equals_int(pic.height, i ? 1080 : 720);
+    fail_unless_equals_int(avc ? pic.h264_level : pic.h265_level,
+                           avc ? (i ? 42 : 40) : (i ? 123 : 120));
+    fail_unless_equals_int(pic.bitrate, pic.width * pic.height / 8 * 60);
+    assert_src_caps_string(h, "level", i ? (avc ? "4.2" : "4.1") : "4");
+    fail_unless_equals_int(take_caps_events(h), 1);
+  }
+  gst_harness_teardown(h);
+  mpp_mock_rga_set_enabled(FALSE);
+}
+
+GST_START_TEST(test_first_resized_picture_has_new_level) {
+  check_first_resized_picture("mpph264enc", TRUE);
+  check_first_resized_picture("mpph265enc", FALSE);
 }
 GST_END_TEST
 
@@ -2030,6 +2273,13 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_drop_threshold_uses_the_key_mpp_actually_registers);
   tcase_add_test(tc, test_rejected_config_key_fails_the_apply);
   tcase_add_test(tc, test_refused_temporal_ref_cfg_fails_the_apply_and_retries);
+  tcase_add_test(tc, test_h264_strict_profile_peers);
+  tcase_add_test(tc, test_h264_baseline_matches_constrained_peer);
+  tcase_add_test(tc, test_h264_default_level_matrix);
+  tcase_add_test(tc, test_h264_auto_level_only_rises_until_new_format);
+  tcase_add_test(tc, test_h264_auto_level_checks_coded_width);
+  tcase_add_test(tc, test_h264_auto_level_checks_coded_height);
+  tcase_add_test(tc, test_first_resized_picture_has_new_level);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_frame_rate);
   tcase_add_test(tc, test_h264_level_is_raised_for_an_out_of_level_bitrate);
   tcase_add_test(tc, test_h264_level_is_kept_when_the_stream_conforms);
@@ -2039,6 +2289,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc, test_h265_level_follows_the_tier_bitrate_ceiling);
   tcase_add_test(tc, test_h264_level_uses_the_exact_fractional_frame_rate);
   tcase_add_test(tc, test_h265_level_uses_the_exact_fractional_frame_rate);
+  tcase_add_test(tc, test_h265_level_counts_coded_samples_and_axis_limits);
   tcase_add_test(tc, test_h264_stream_outside_every_level_is_rejected);
   tcase_add_test(tc, test_h265_stream_outside_every_level_is_rejected);
   tcase_add_test(tc, test_level_ignores_bitrate_under_fixed_qp);
@@ -2071,6 +2322,7 @@ Suite *mpp_gstharness_suite(void) {
   tcase_add_test(tc,
                  test_eos_backpressure_is_bounded_and_not_reported_as_success);
   tcase_add_test(tc, test_flush_wakes_pending_full_frame);
+  tcase_add_test(tc, test_flush_events_wake_pending_full_frame);
   tcase_add_test(tc, test_missing_oldest_frame_drops_normal_packet_safely);
   tcase_add_test(tc, test_missing_oldest_frame_drops_rc_packet_safely);
   suite_add_tcase(s, tc);

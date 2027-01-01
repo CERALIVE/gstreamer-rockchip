@@ -497,6 +497,8 @@ gst_mpp_rga_real_composite (const GstMppRgaIm2dCompositeRequest * request,
       request->pat_height, request->pat_format, request->pat_wstride,
       request->pat_hstride);
   pat.global_alpha = request->pat_alpha;
+  /* librga takes the second blend alpha from dst, even with a pat buffer. */
+  output.global_alpha = request->pat_alpha;
   imsetColorSpace (&source, transform->src_color_space_mode);
   imsetColorSpace (&output, transform->dst_color_space_mode);
 

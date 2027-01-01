@@ -52,6 +52,7 @@ struct _GstMppH264Enc
 
   GstMppH264Profile profile;
   gint level;
+  gint auto_floor;              /* Streaming thread, per negotiated format */
 
   guint qp_init;
   guint qp_min;
@@ -73,11 +74,13 @@ typedef struct
   gint qp_ip;
   MppEncRcMode rc_mode;
   gboolean level_ok;
+  gboolean auto_level;
 } GstMppH264EncPropertiesSnapshot;
 
 #define parent_class gst_mpp_h264_enc_parent_class
 G_DEFINE_TYPE (GstMppH264Enc, gst_mpp_h264_enc, GST_TYPE_MPP_ENC);
 
+#define GST_MPP_H264_LEVEL_AUTO 0
 #define DEFAULT_PROP_LEVEL 40   /* 1080p@30fps */
 #define DEFAULT_PROP_PROFILE GST_MPP_H264_PROFILE_HIGH
 #define DEFAULT_PROP_QP_INIT 26
@@ -112,7 +115,7 @@ GST_STATIC_PAD_TEMPLATE ("src",
         GST_MPP_H264_ENC_SIZE_CAPS ","
         "stream-format = (string) { byte-stream }, "
         "alignment = (string) { au }, "
-        "profile = (string) { baseline, main, high }"));
+        "profile = (string) { baseline, main, high, constrained-baseline }"));
 
 static GstStaticPadTemplate gst_mpp_h264_enc_sink_template =
     GST_STATIC_PAD_TEMPLATE ("sink",
@@ -170,6 +173,7 @@ gst_mpp_h264_enc_level_get_type (void)
       {60, "6", "6"},
       {61, "6.1", "6.1"},
       {62, "6.2", "6.2"},
+      {GST_MPP_H264_LEVEL_AUTO, "Auto", "auto"},
       {0, NULL, NULL},
     };
     level = g_enum_register_static ("GstMppH264Level", levels);
@@ -180,9 +184,8 @@ gst_mpp_h264_enc_level_get_type (void)
 /*
  * H.264 level limits, Table A-1 of ITU-T H.264. Identical values to MPP's own
  * `level_infos[]` (mpp/codec/enc/h264/h264e_sps.c at the pinned 1.5.0-1), which
- * is deliberate: MPP consults only max_mbs there, so this table extends the
- * same numbers to the two axes it leaves unchecked while agreeing with it
- * exactly on the one it does check.
+ * is deliberate: MPP checks frame area alone. We also check each coded
+ * dimension, macroblock rate and bitrate.
  *
  * max_br is in units of cpbBrVclFactor bits/s -- 1000 for Baseline/Main, 1250
  * for High (Table A-1's "cpbBrVclFactor" column) -- not bits/s.
@@ -242,7 +245,7 @@ gst_mpp_h264_enc_cpb_br_vcl_factor (GstMppH264Profile profile)
 }
 
 /*
- * The lowest level index whose frame size, macroblock rate AND bitrate limits
+ * The lowest level index whose geometry, macroblock rate and bitrate limits
  * all admit this configuration. 1b is skipped as a target exactly as MPP skips
  * it, and an unreachable configuration saturates at the top level rather than
  * wrapping to a small one.
@@ -252,19 +255,10 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
     const GstMppEncRateInfo * rate, gboolean * conforming)
 {
   guint factor = gst_mpp_h264_enc_cpb_br_vcl_factor (profile);
-  guint64 mbs;
-  guint64 mb_ticks;
+  guint64 width = GST_ROUND_UP_16 ((guint64) rate->width) / 16;
+  guint64 height = GST_ROUND_UP_16 ((guint64) rate->height) / 16;
+  guint64 mbs = width * height;
   guint i;
-
-  mbs = (guint64) GST_ROUND_UP_16 (rate->width) *
-      GST_ROUND_UP_16 (rate->height) / 256;
-
-  /* The macroblock rate is compared by cross-multiplication rather than by
-   * evaluating mbs * fps_n / fps_d: the quotient is not an integer in general,
-   * and rounding it either way loses violations that sit inside one frame per
-   * second. Both denominators are positive, so the comparison is exact and the
-   * products stay well inside guint64 for any geometry GstVideoInfo accepts. */
-  mb_ticks = mbs * (guint64) rate->fps_n;
 
   *conforming = TRUE;
 
@@ -273,9 +267,13 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
 
     if (limits->level == GST_MPP_H264_LEVEL_1B)
       continue;
-    if (mbs > (guint64) limits->max_mbs)
+    /* Annex A limits each coded axis to sqrt(8 * MaxFS) macroblocks. */
+    if (mbs > (guint64) limits->max_mbs ||
+        width * width > 8 * (guint64) limits->max_mbs ||
+        height * height > 8 * (guint64) limits->max_mbs)
       continue;
-    if (mb_ticks > (guint64) limits->max_mbps * (guint64) rate->fps_d)
+    /* Bound the area before cross-multiplying the exact fractional rate. */
+    if (mbs * rate->fps_n > (guint64) limits->max_mbps * rate->fps_d)
       continue;
     if (rate->bitrate
         && (guint64) rate->bitrate > (guint64) limits->max_br * factor)
@@ -294,8 +292,7 @@ gst_mpp_h264_enc_required_level_index (GstMppH264Profile profile,
  * MPP raises an under-declared level for frame size alone (h264e_sps.c only
  * tests max_MBs), so a 1080p60 stream declared at level 4 keeps emitting an SPS
  * that claims level 4 while exceeding its macroblock rate by 2x. Raising here
- * is what MPP already does on the one axis it checks, extended to the two it
- * does not.
+ * extends MPP's area check to coded dimensions, rate and bitrate.
  *
  * Raising rather than rejecting is deliberate and load-bearing where a higher
  * conforming level EXISTS: `level` defaults to 4 and cerastream never sets it,
@@ -322,9 +319,8 @@ gst_mpp_h264_enc_effective_level (GstVideoEncoder * encoder,
 
   if (rate->width <= 0 || rate->height <= 0 || rate->fps_n <= 0
       || rate->fps_d <= 0)
-    return TRUE;
+    return declared != GST_MPP_H264_LEVEL_AUTO;
 
-  declared_index = gst_mpp_h264_enc_level_index (declared);
   required_index =
       gst_mpp_h264_enc_required_level_index (profile, rate, &conforming);
   required = gst_mpp_h264_enc_level_limits[required_index].level;
@@ -337,6 +333,15 @@ gst_mpp_h264_enc_effective_level (GstVideoEncoder * encoder,
     return FALSE;
   }
 
+  if (declared == GST_MPP_H264_LEVEL_AUTO) {
+    gint floor = GST_MPP_H264_ENC (encoder)->auto_floor;
+
+    *effective = floor && gst_mpp_h264_enc_level_index (floor) > required_index
+        ? floor : required;
+    return TRUE;
+  }
+
+  declared_index = gst_mpp_h264_enc_level_index (declared);
   if (required_index <= declared_index)
     return TRUE;
 
@@ -487,6 +492,7 @@ gst_mpp_h264_enc_set_src_caps (GstVideoEncoder * encoder,
 {
   GstStructure *structure;
   GstCaps *caps;
+  GEnumClass *profiles;
   gchar *string;
 
   caps = gst_caps_new_empty_simple ("video/x-h264");
@@ -496,9 +502,12 @@ gst_mpp_h264_enc_set_src_caps (GstVideoEncoder * encoder,
       G_TYPE_STRING, "byte-stream", NULL);
   gst_structure_set (structure, "alignment", G_TYPE_STRING, "au", NULL);
 
-  string = g_enum_to_string (GST_TYPE_MPP_H264_ENC_PROFILE, profile);
-  gst_structure_set (structure, "profile", G_TYPE_STRING, string, NULL);
-  g_free (string);
+  profiles = g_type_class_ref (GST_TYPE_MPP_H264_ENC_PROFILE);
+  /* MPP sets constraint_set0 and constraint_set1 for Baseline. */
+  gst_structure_set (structure, "profile", G_TYPE_STRING,
+      profile == GST_MPP_H264_PROFILE_BASELINE ? "constrained-baseline" :
+      g_enum_get_value (profiles, profile)->value_nick, NULL);
+  g_type_class_unref (profiles);
 
   string = g_enum_to_string (GST_TYPE_MPP_H264_ENC_LEVEL, level);
   gst_structure_set (structure, "level", G_TYPE_STRING, string, NULL);
@@ -519,6 +528,7 @@ gst_mpp_h264_enc_snapshot_properties (GstVideoEncoder * encoder,
   gst_mpp_enc_snapshot_rate_info (encoder, &rate);
 
   properties->profile = self->profile;
+  properties->auto_level = self->level == GST_MPP_H264_LEVEL_AUTO;
   /* The declared level is what the operator asked for; the effective one is
    * what MPP is configured with and what the caps publish. They differ when the
    * declared level cannot carry the negotiated rate. */
@@ -592,8 +602,13 @@ gst_mpp_h264_enc_apply_properties (GstVideoEncoder * encoder)
   if (!applied)
     return TRUE;
 
-  return gst_mpp_h264_enc_set_src_caps (encoder, properties.profile,
-      properties.level);
+  if (!gst_mpp_h264_enc_set_src_caps (encoder, properties.profile,
+          properties.level))
+    return FALSE;
+
+  GST_MPP_H264_ENC (encoder)->auto_floor =
+      properties.auto_level ? properties.level : 0;
+  return TRUE;
 }
 
 static gboolean
@@ -605,6 +620,7 @@ gst_mpp_h264_enc_set_format (GstVideoEncoder * encoder,
   if (!pclass->set_format (encoder, state))
     return FALSE;
 
+  GST_MPP_H264_ENC (encoder)->auto_floor = 0;
   return gst_mpp_h264_enc_apply_properties (encoder);
 }
 
@@ -614,11 +630,11 @@ gst_mpp_h264_enc_handle_frame (GstVideoEncoder * encoder,
 {
   GstVideoEncoderClass *pclass = GST_VIDEO_ENCODER_CLASS (parent_class);
 
-  if (G_UNLIKELY (g_atomic_int_get (&GST_MPP_ENC (encoder)->flushing)))
+  if (G_UNLIKELY (gst_mpp_enc_check_input (encoder) != GST_FLOW_OK))
     return pclass->handle_frame (encoder, frame);
 
-  if (G_UNLIKELY (!gst_mpp_h264_enc_apply_properties (encoder))) {
-    gst_video_codec_frame_unref (frame);
+  if (G_UNLIKELY (!gst_mpp_enc_apply_before_frame (encoder))) {
+    gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_NOT_NEGOTIATED;
   }
 
@@ -629,6 +645,7 @@ static void
 gst_mpp_h264_enc_init (GstMppH264Enc * self)
 {
   self->parent.mpp_type = MPP_VIDEO_CodingAVC;
+  self->parent.apply_codec_properties = gst_mpp_h264_enc_apply_properties;
 
   self->profile = DEFAULT_PROP_PROFILE;
   self->level = DEFAULT_PROP_LEVEL;
@@ -667,7 +684,7 @@ gst_mpp_h264_enc_class_init (GstMppH264EncClass * klass)
 
   g_object_class_install_property (gobject_class, PROP_LEVEL,
       g_param_spec_enum ("level", "H264 level",
-          "H264 level (40~41 = 1080p@30fps, 42 = 1080p60fps, 50~52 = 4K@30fps)",
+          "H264 level (auto: lowest fitting level, only raised until format changes)",
           GST_TYPE_MPP_H264_ENC_LEVEL, DEFAULT_PROP_LEVEL,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 

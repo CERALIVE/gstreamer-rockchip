@@ -31,8 +31,6 @@
 #define GST_MPP_VIDEO_DEC(obj) (G_TYPE_CHECK_INSTANCE_CAST((obj), \
     GST_TYPE_MPP_VIDEO_DEC, GstMppVideoDec))
 
-#define MPP_VIDEO_DEC_DRAIN_NO_PROGRESS_US (100 * 1000)
-
 #define GST_CAT_DEFAULT mpp_video_dec_debug
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
 
@@ -41,6 +39,7 @@ struct _GstMppVideoDec
   GstMppDec parent;
 
   gint poll_timeout;
+  gboolean requested_fbc;
 };
 
 #define parent_class gst_mpp_video_dec_parent_class
@@ -189,6 +188,8 @@ gst_mpp_video_dec_set_format (GstVideoDecoder * decoder,
       return FALSE;
   }
 
+  if (!mppdec->input_state)
+    GST_MPP_VIDEO_DEC (decoder)->requested_fbc = FALSE;
   return pclass->set_format (decoder, state);
 }
 
@@ -199,8 +200,22 @@ gst_mpp_video_dec_startup (GstVideoDecoder * decoder)
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   GstVideoCodecState *state = mppdec->input_state;
   GstBuffer *codec_data = state->codec_data;
+  gboolean fbc = mppdec->fbc && gst_mpp_dec_can_use_fbc (mppdec);
   GstMapInfo mapinfo = { 0, };
   MppPacket mpkt;
+
+  /* Clear a reused context's old request before feeding the new headers. */
+  if (fbc || self->requested_fbc) {
+    MppFrameFormat mpp_format = MPP_FMT_YUV420SP;
+
+    if (fbc)
+      mpp_format |= MPP_FRAME_FBC_AFBC_V2;
+    if (mppdec->mpi->control (mppdec->mpp_ctx, MPP_DEC_SET_OUTPUT_FORMAT,
+            &mpp_format) == MPP_OK)
+      self->requested_fbc = fbc;
+    else if (!fbc)
+      return FALSE;
+  }
 
   /* Send extra codec data */
   if (codec_data) {
@@ -214,12 +229,6 @@ gst_mpp_video_dec_startup (GstVideoDecoder * decoder)
     mpp_packet_deinit (&mpkt);
     gst_buffer_unmap (codec_data, &mapinfo);
     gst_buffer_unref (codec_data);
-  }
-
-  if (mppdec->fbc) {
-    MppFrameFormat mpp_format = MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V2;
-    mppdec->mpi->control (mppdec->mpp_ctx, MPP_DEC_SET_OUTPUT_FORMAT,
-        &mpp_format);
   }
 
   self->poll_timeout = 0;
@@ -255,15 +264,28 @@ gst_mpp_video_dec_poll_mpp_frame (GstVideoDecoder * decoder, gint timeout_ms)
   GstMppVideoDec *self = GST_MPP_VIDEO_DEC (decoder);
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   MppFrame mframe = NULL;
+  MPP_RET ret;
+  gint generation = g_atomic_int_get (&mppdec->reset_generation);
 
   if (self->poll_timeout != timeout_ms) {
+    ret = mppdec->mpi->control (mppdec->mpp_ctx, MPP_SET_OUTPUT_TIMEOUT,
+        &timeout_ms);
+    if (ret != MPP_OK)
+      goto failed;
     self->poll_timeout = timeout_ms;
-    mppdec->mpi->control (mppdec->mpp_ctx, MPP_SET_OUTPUT_TIMEOUT, &timeout_ms);
   }
 
-  mppdec->mpi->decode_get_frame (mppdec->mpp_ctx, &mframe);
+  ret = mppdec->mpi->decode_get_frame (mppdec->mpp_ctx, &mframe);
+  if (ret == MPP_OK)
+    return mframe;
+  if (mframe)
+    mpp_frame_deinit (&mframe);
+  if (ret == MPP_ERR_TIMEOUT)
+    return NULL;
 
-  return mframe;
+failed:
+  gst_mpp_dec_output_failed (decoder, generation, ret);
+  return NULL;
 }
 
 static gboolean
@@ -273,7 +295,8 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   GstMppDec *mppdec = GST_MPP_DEC (decoder);
   MppPacket mpkt;
   MPP_RET ret;
-  gint64 deadline;
+  gint generation = mppdec->drain_generation;
+  const gchar *reason = "end of stream packet refused for two seconds";
 
   /* It's safe to stop decoding immediately */
   if (!drain)
@@ -282,26 +305,28 @@ gst_mpp_video_dec_shutdown (GstVideoDecoder * decoder, gboolean drain,
   mpp_packet_init (&mpkt, NULL, 0);
   mpp_packet_set_eos (mpkt);
 
-  deadline = g_get_monotonic_time () + MPP_VIDEO_DEC_DRAIN_NO_PROGRESS_US;
-  while (g_get_monotonic_time () < deadline) {
+  while (!gst_mpp_dec_drain_stalled (mppdec)) {
+    if (generation != g_atomic_int_get (&mppdec->reset_generation)) {
+      *shutdown_result = GST_FLOW_FLUSHING;
+      mpp_packet_deinit (&mpkt);
+      return FALSE;
+    }
     ret = mppdec->mpi->decode_put_packet (mppdec->mpp_ctx, mpkt);
     if (ret == MPP_OK) {
       mpp_packet_deinit (&mpkt);
       return TRUE;
     }
 
-    if (ret != MPP_ERR_BUFFER_FULL) {
+    if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT) {
       GST_ERROR_OBJECT (decoder, "failed to send EOS packet: %d", ret);
-      goto error;
+      reason = "end of stream packet rejected";
+      break;
     }
 
     g_usleep (1000);
   }
 
-  GST_ERROR_OBJECT (decoder, "timed out waiting for decoder input capacity");
-
-error:
-  *shutdown_result = GST_FLOW_ERROR;
+  *shutdown_result = gst_mpp_dec_drain_failed (decoder, reason);
   mppdec->mpi->reset (mppdec->mpp_ctx);
   mpp_packet_deinit (&mpkt);
   return FALSE;

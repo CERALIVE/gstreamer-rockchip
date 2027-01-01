@@ -74,6 +74,19 @@ struct _GstMppDec
   /* generation bumped before a non-draining reset wakes blocked MPP calls */
   gint reset_generation;
 
+  /* Shared by EOS submission and completion under the decoder mutex. */
+  gint drain_generation;
+  gint drain_output_generation;
+  gint64 drain_since;
+
+  /* A late picture can set task_ret back to GST_FLOW_OK before the output
+   * task stops. Remember the drain error until reset so a failed poll cannot
+   * report the same stall twice. Protected by the stream lock. */
+  gboolean drain_error_posted;
+
+  /* Odd while processing output, even while polling MPP. */
+  gint output_generation;
+
   /* drop frames when flushing but not draining */
   gboolean draining;
 
@@ -117,12 +130,20 @@ struct _GstMppDecClass
     MppFrame (*poll_mpp_frame) (GstVideoDecoder * decoder, gint timeout_ms);
     gboolean (*shutdown) (GstVideoDecoder * decoder, gboolean drain,
       GstFlowReturn * shutdown_result);
+  void (*retire_output) (GstVideoDecoder * decoder);
 };
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GstMppDec, gst_object_unref);
 GType gst_mpp_dec_get_type (void);
 
 #define GST_FLOW_TIMEOUT GST_FLOW_CUSTOM_ERROR_1
+
+gboolean gst_mpp_dec_drain_stalled (GstMppDec * self);
+GstFlowReturn gst_mpp_dec_drain_failed (GstVideoDecoder * decoder,
+    const gchar * reason);
+gboolean gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder);
+void gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
+    MPP_RET ret);
 
 #define MPP_DEC_OUT_FORMATS_BASE "NV12, NV16"
 
@@ -163,6 +184,8 @@ GType gst_mpp_dec_get_type (void);
     GST_VIDEO_CAPS_MAKE (fmts) ", " MPP_DEC_FEATURE_RFBC " = (int) 1;" \
     GST_VIDEO_CAPS_MAKE_WITH_FEATURES (GST_CAPS_FEATURE_MEMORY_DMABUF, fmts) \
     ", " MPP_DEC_FEATURE_RFBC " = (int) 1"
+
+gboolean gst_mpp_dec_can_use_fbc (GstMppDec * self);
 
 void gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder,
     GstVideoFormat format, gint width, gint height);

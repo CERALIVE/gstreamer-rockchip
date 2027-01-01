@@ -385,6 +385,8 @@ gst_rga_compositor_collect_inputs (GstVideoAggregator * videoaggregator,
     inputs[index].pad = gst_object_ref (video_pad);
     inputs[index].buffer = gst_buffer_ref (buffer);
     inputs[index].index = index;
+    /* GstVideoAggregator sorts the pads and writes zorder under this lock. */
+    g_object_get (video_pad, "zorder", &inputs[index].config.zorder, NULL);
     count++;
   }
   GST_OBJECT_UNLOCK (videoaggregator);
@@ -772,11 +774,6 @@ gst_rga_compositor_aggregate_frames (GstVideoAggregator * videoaggregator,
   }
   g_mutex_unlock (&self->lock);
 
-  if (inputs[1].buffer) {
-    for (i = 0; i < 2; i++)
-      g_object_get (inputs[i].pad, "zorder", &inputs[i].config.zorder, NULL);
-  }
-
   if (!gst_rga_compositor_frame_from_buffer (output_buffer,
           &videoaggregator->info, GST_VIDEO_FORMAT_NV12, &output_frame,
           &reason)) {
@@ -1133,6 +1130,15 @@ gst_rga_compositor_drop_hidden (GstVideoAggregator * videoaggregator,
   for (i = 0; i < 2 && GST_CLOCK_TIME_IS_VALID (time); i++)
     if (inputs[i].pad)
       gst_object_sync_values (GST_OBJECT (inputs[i].pad), time);
+
+  /* Sync can reorder the pads. Refresh the chosen pair before deciding
+   * visibility, since aggregate_frames won't collect these inputs again. */
+  if (inputs[0].pad && inputs[1].pad) {
+    GST_OBJECT_LOCK (videoaggregator);
+    for (i = 0; i < 2; i++)
+      g_object_get (inputs[i].pad, "zorder", &inputs[i].config.zorder, NULL);
+    GST_OBJECT_UNLOCK (videoaggregator);
+  }
 
   /* Hold both locks, so the two values belong to the same moment. */
   for (i = 0; i < 2; i++)

@@ -222,11 +222,11 @@ gst_mpp_jpeg_enc_handle_frame (GstVideoEncoder * encoder,
 {
   GstVideoEncoderClass *pclass = GST_VIDEO_ENCODER_CLASS (parent_class);
 
-  if (G_UNLIKELY (g_atomic_int_get (&GST_MPP_ENC (encoder)->flushing)))
+  if (G_UNLIKELY (gst_mpp_enc_check_input (encoder) != GST_FLOW_OK))
     return pclass->handle_frame (encoder, frame);
 
   if (G_UNLIKELY (!gst_mpp_jpeg_enc_apply_properties (encoder))) {
-    gst_video_codec_frame_unref (frame);
+    gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_NOT_NEGOTIATED;
   }
 

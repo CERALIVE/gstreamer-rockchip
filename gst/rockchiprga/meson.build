@@ -60,6 +60,27 @@ test('rockchiprga rgacompositor layouts and DMA-BUF aggregation',
   is_parallel : false)
 
 if mpp_dep.found()
+  camera_formats = executable('dec-camera-formats',
+    ['../../tests/check/dec-camera-formats.c', 'gstrgaconvert.c',
+     'gstrgautil.c', '../rockchipmpp/gstmppconversionstats.c',
+     '../rockchipmpp/gstmpprgabackend.c', '../rockchipmpp/gstmpprgatuple.c'],
+    c_args : [gst_rockchip_args, '-Wextra', '-DHAVE_RGA',
+              '-DGST_MPP_RGA_ENABLE_IM2D'],
+    include_directories : [configinc, rockchiprga_inc],
+    dependencies : [gstbase_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep,
+                    rga_dep, mpp_dep],
+    link_with : mock_mpp)
+  test('rockchipmpp camera formats through rgaconvert', camera_formats,
+    depends : [rockchipmpp, mock_mpp],
+    env : [
+      'GST_PLUGIN_PATH=' + meson.project_build_root() / 'gst/rockchipmpp',
+      'LD_PRELOAD=' + meson.project_build_root() / 'gst/rockchipmpp/libmppmock.so',
+      'GST_MPP_ALLOW_CPU_COPY=0',
+      'GST_MPP_NO_RGA=1',
+    ],
+    workdir : meson.project_build_root(),
+    is_parallel : false)
+
   enc_dmabuf = executable('enc-dmabuf', '../../tests/check/enc-dmabuf.c',
     dependencies : [gst_dep, gstvideo_dep, gstallocators_dep, gstcheck_dep],
     link_with : mock_mpp)

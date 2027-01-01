@@ -10,7 +10,7 @@ build_suite="$(. /etc/os-release; printf '%s' "${VERSION_CODENAME}")"
 	exit 1
 }
 arch="${DEB_ARCH:-$(dpkg --print-architecture)}"
-version="${CERALIVE_GSTREAMER_ROCKCHIP_VERSION:-1.14.4+ceralive.1}"
+version="${CERALIVE_GSTREAMER_ROCKCHIP_VERSION:-1.15.0+ceralive.1}"
 triplet="$(dpkg-architecture -a "${arch}" -qDEB_HOST_MULTIARCH)"
 build_dir="${BUILD_DIR:-${root}/build-deb-${arch}}"
 stage_dir="${STAGE_DIR:-${root}/stage-deb-${arch}}"

@@ -406,6 +406,13 @@ test_harness_new (FakeRga * fake, gboolean with_secondary)
 static void
 test_harness_clear (TestHarness * test)
 {
+  GstBus *bus = gst_element_get_bus (test->output->element);
+
+  /* Teardown messages on a standalone bus can retain the compositor. */
+  if (bus) {
+    gst_bus_set_flushing (bus, TRUE);
+    gst_object_unref (bus);
+  }
   if (test->secondary)
     gst_harness_teardown (test->secondary);
   if (test->primary)
@@ -727,6 +734,8 @@ struct _LayoutEdit
   GMutex *lock;
   gint skip;
   void (*write) (LayoutEdit * edit);
+  GAsyncQueue *removing;
+  GAsyncQueue *removed;
 };
 
 static LayoutEdit *live_edit;
@@ -958,6 +967,76 @@ GST_START_TEST (test_release_enters_parent_without_layout_lock)
 GST_END_TEST;
 
 static void
+inset_removing (GstChildProxy * proxy, GObject * child, const gchar * name,
+    LayoutEdit * edit)
+{
+  (void) proxy;
+  (void) name;
+  if (child == G_OBJECT (edit->inset))
+    g_async_queue_push (edit->removing, edit);
+}
+
+static gpointer
+remove_inset (gpointer data)
+{
+  LayoutEdit *edit = data;
+
+  gst_element_release_request_pad (edit->element, edit->inset);
+  g_async_queue_push (edit->removed, g_thread_self ());
+  return NULL;
+}
+
+/* Rendering owns the video aggregator lock. Resume it only once the
+ * release thread reaches child-removed, just before the parent call. */
+static void
+start_removal (LayoutEdit * edit)
+{
+  g_thread_new ("remove-inset", remove_inset, edit);
+  fail_unless (g_async_queue_timeout_pop (edit->removing,
+          5 * G_USEC_PER_SEC) == edit);
+}
+
+GST_START_TEST (test_remove_inset_before_and_after_layout_read)
+{
+  guint order;
+
+  for (order = 0; order < 2; order++) {
+    FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .composite_result = IM_STATUS_SUCCESS };
+    TestHarness test = test_harness_new (&fake, TRUE);
+    GstElement *element = test.output->element;
+    LayoutEdit edit = {
+      .element = element,
+      .inset = gst_element_get_static_pad (element, "sink_1"),
+      .tester = g_thread_self (),
+      .removing = g_async_queue_new (),
+      .removed = g_async_queue_new (),
+    };
+    GThread *thread;
+    gulong handler = g_signal_connect (element, "child-removed",
+        G_CALLBACK (inset_removing), &edit);
+
+    gst_buffer_unref (push_pair_and_pull (&test));
+    arm_live_edit (&edit, order == 0 ? GST_OBJECT_GET_LOCK (element) :
+        rgacompositor_layout_mutex (element), start_removal);
+    push_layout_pair (&test, GST_SECOND / 30);
+    thread = g_async_queue_timeout_pop (edit.removed, 5 * G_USEC_PER_SEC);
+    fail_unless (thread != NULL, "inset removal blocked %s layout read",
+        order == 0 ? "before" : "after");
+    g_thread_join (thread);
+    fail_unless (gst_element_get_static_pad (element, "sink_1") == NULL);
+    gst_buffer_unref (gst_harness_pull (test.output));
+    fail_unless_equals_int (fake.composite_calls, 2);
+    g_signal_handler_disconnect (element, handler);
+    gst_object_unref (edit.inset);
+    test_harness_clear (&test);
+    g_async_queue_unref (edit.removing);
+    g_async_queue_unref (edit.removed);
+  }
+}
+GST_END_TEST;
+
+static void
 read_layout_on_pad_change (GstChildProxy * proxy, GObject * child,
     const gchar * name, guint * calls)
 {
@@ -1007,6 +1086,115 @@ GST_END_TEST;
 GST_START_TEST (test_leaving_custom_keeps_sampled_rectangle)
 {
   check_live_edit (leave_custom, small_inset, preset_inset);
+}
+GST_END_TEST;
+
+/* cerastream shrinks each axis to min(old,new), moves, then grows.
+ * Both first writes are deliberate no-ops when growing in both axes. */
+static const im_rect move_states[] = {
+  {1440, 810, 480, 270},
+  {1440, 810, 480, 270},
+  {1440, 810, 480, 270},
+  {0, 810, 480, 270},
+  {0, 0, 480, 270},
+  {0, 0, 1440, 270},
+  {0, 0, 1440, 810},
+};
+
+static void
+move_step (GstPad * inset, guint step)
+{
+  static const gchar *names[] = {
+    "width", "height", "xpos", "ypos", "width", "height"
+  };
+  const gint values[] = { 480, 270, 0, 0, 1440, 810 };
+
+  g_object_set (inset, names[step], values[step], NULL);
+}
+
+static gpointer
+move_and_reorder (gpointer data)
+{
+  LayoutEdit *edit = data;
+  guint i;
+
+  for (i = 0; i < 6; i++)
+    move_step (edit->inset, i);
+  publish_custom (edit);
+  g_object_set (edit->primary, "zorder", 2u, NULL);
+  return NULL;
+}
+
+static void
+edit_during_render (LayoutEdit * edit)
+{
+  g_thread_join (g_thread_new ("live-move", move_and_reorder, edit));
+}
+
+GST_START_TEST (test_live_move_keeps_geometry_and_blend_order)
+{
+  guint preset;
+
+  for (preset = 0; preset < 2; preset++) {
+    FakeRga fake = { .available = TRUE, .process_result = IM_STATUS_SUCCESS,
+      .composite_result = IM_STATUS_SUCCESS };
+    TestHarness test = test_harness_new (&fake, TRUE);
+    GstElement *element = test.output->element;
+    LayoutEdit edit = {
+      .element = element,
+      .primary = gst_element_get_static_pad (element, "sink_0"),
+      .inset = gst_element_get_static_pad (element, "sink_1"),
+      .tester = g_thread_self (),
+    };
+    GstBus *bus = gst_bus_new ();
+    guint frame;
+
+    gst_element_set_bus (element, bus);
+    set_rectangle (edit.primary, (im_rect) { 0, 0, 1920, 1080 });
+    set_rectangle (edit.inset, move_states[0]);
+    if (!preset)
+      publish_custom (&edit);
+
+    /* Frames 0..6 sample every stored state, 7 publishes custom. Replay
+     * the entire edit during frame 8, after sampling but before blending. */
+    for (frame = 0; frame <= 9; frame++) {
+      GstMppRgaIm2dRequest *blend = &fake.last_composite.transform;
+      im_rect expected = move_states[MIN (frame, 6)];
+      GstBuffer *output;
+
+      if (frame >= 1 && frame <= 6)
+        move_step (edit.inset, frame - 1);
+      if (frame == 7)
+        publish_custom (&edit);
+      if (frame == 8) {
+        if (preset)
+          g_object_set (element, "layout",
+              GST_RGA_COMPOSITOR_LAYOUT_PIP_TOP_RIGHT, NULL);
+        set_rectangle (edit.inset, move_states[0]);
+        expected = move_states[0];
+        arm_live_edit (&edit, rgacompositor_layout_mutex (element),
+            edit_during_render);
+      }
+      if (preset && (frame < 7 || frame == 8))
+        expected = preset_inset;
+      output = push_pair_and_pull_full (&test, 1920, 1080,
+          frame * GST_SECOND / 30);
+      gst_buffer_unref (output);
+      fail_unless (g_atomic_pointer_get (&live_edit) == NULL);
+      fail_unless (gst_bus_pop_filtered (bus, GST_MESSAGE_ERROR) == NULL);
+      fail_unless_equals_int (fake.composite_calls, frame + 1);
+      fail_unless_equals_int (blend->dst_x, expected.x);
+      fail_unless_equals_int (blend->dst_y, expected.y);
+      fail_unless_equals_int (blend->dst_rect_width, expected.width);
+      fail_unless_equals_int (blend->dst_rect_height, expected.height);
+      fail_unless_equals_int (blend->usage & IM_ALPHA_BLEND_MASK,
+          frame == 9 ? IM_ALPHA_BLEND_SRC_OVER : IM_ALPHA_BLEND_DST_OVER);
+    }
+    gst_object_unref (edit.primary);
+    gst_object_unref (edit.inset);
+    test_harness_clear (&test);
+    gst_object_unref (bus);
+  }
 }
 GST_END_TEST;
 
@@ -1254,6 +1442,7 @@ assert_input_allocation (TestHarness * test, const gchar * pad_name,
   gst_buffer_pool_config_get_allocator (config, &allocator, &params);
   fail_unless (allocator == test->allocator);
   gst_structure_free (config);
+  gst_object_unref (pool);
 
   gst_query_unref (query);
   gst_caps_unref (caps);
@@ -2558,6 +2747,55 @@ GST_START_TEST (test_repeated_main_leaves_the_queued_picture_alone)
 }
 GST_END_TEST;
 
+static void
+check_timed_zorder (gboolean inset_alone)
+{
+  Scene scene;
+  GstPad *primary;
+  GstControlSource *source = gst_interpolation_control_source_new ();
+  GstTimedValueControlSource *values = GST_TIMED_VALUE_CONTROL_SOURCE (source);
+  guint frame, blend[3];
+
+  scene_init (&scene);
+  g_object_set (scene.element, "inset-alone", inset_alone, NULL);
+  primary = gst_element_get_static_pad (scene.element, "sink_0");
+  g_object_set (source, "mode", GST_INTERPOLATION_MODE_NONE, NULL);
+  fail_unless (gst_timed_value_control_source_set (values, 0, 0));
+  fail_unless (gst_timed_value_control_source_set (values, GST_SECOND, 2));
+  fail_unless (gst_object_add_control_binding (GST_OBJECT (primary),
+          gst_direct_control_binding_new_absolute (GST_OBJECT (primary),
+              "zorder", source)));
+  gst_object_unref (source);
+  gst_object_unref (primary);
+
+  /* At 30 fps the main crosses the inset's default order of 1 on frame 30. */
+  for (frame = 0; frame <= 31; frame++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+    if (frame >= 29)
+      blend[frame - 29] =
+          scene.fake.last_composite.transform.usage & IM_ALPHA_BLEND_MASK;
+  }
+  GST_DEBUG ("inset-alone=%d frames 29/30/31 blend=%u/%u/%u", inset_alone,
+      blend[0], blend[1], blend[2]);
+  fail_unless_equals_int (blend[0], IM_ALPHA_BLEND_DST_OVER);
+  fail_unless_equals_int (blend[1], IM_ALPHA_BLEND_SRC_OVER);
+  fail_unless_equals_int (blend[2], IM_ALPHA_BLEND_SRC_OVER);
+  scene_clear (&scene);
+}
+
+GST_START_TEST (test_timed_zorder_with_inset_alone)
+{
+  check_timed_zorder (TRUE);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_timed_zorder_without_inset_alone)
+{
+  check_timed_zorder (FALSE);
+}
+GST_END_TEST;
+
 /* Opacity follows time, not a write. */
 static void
 schedule_alpha (Scene * scene, const gchar * name, gdouble before,
@@ -2802,6 +3040,28 @@ GST_START_TEST (test_unavailable_backend_fails_ready_but_factory_remains)
   gst_object_unref (pipeline);
   gst_object_unref (factory);
   gst_mpp_rga_backend_free (backend);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_inset_alpha_reaches_improcess_destination)
+{
+  const guint alpha[] = { 0, 128, 255 };
+  FakeRga fake = { .available = TRUE, .submit_im2d = TRUE };
+  TestHarness test = test_harness_new (&fake, TRUE);
+  GstPad *inset = gst_element_get_static_pad (test.output->element, "sink_1");
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (alpha); i++) {
+    g_object_set (inset, "alpha", alpha[i] / 255.0, NULL);
+    submitted_calls = 0;
+    gst_buffer_unref (push_pair_and_pull_full (&test, 1920, 1080,
+            i * GST_SECOND / 30));
+    fail_unless_equals_int (submitted_calls, 3);
+    fail_unless_equals_int (fake.last_composite.pat_alpha, alpha[i]);
+    fail_unless_equals_int (submitted_dst[2].global_alpha, alpha[i]);
+  }
+  gst_object_unref (inset);
+  test_harness_clear (&test);
 }
 GST_END_TEST;
 
@@ -3067,10 +3327,12 @@ rgacompositor_suite (void)
 
   tcase_set_timeout (test_case, 30);
   tcase_add_test (test_case, test_release_enters_parent_without_layout_lock);
+  tcase_add_test (test_case, test_remove_inset_before_and_after_layout_read);
   tcase_add_test (test_case, test_pad_notifications_can_read_layout);
   tcase_add_test (test_case, test_custom_resize_keeps_sampled_rectangle);
   tcase_add_test (test_case, test_preset_keeps_sampled_layout_until_custom);
   tcase_add_test (test_case, test_leaving_custom_keeps_sampled_rectangle);
+  tcase_add_test (test_case, test_live_move_keeps_geometry_and_blend_order);
   tcase_add_test (test_case, test_live_edit_tears_a_split_read);
   tcase_add_test (test_case, test_invalid_custom_rectangle_still_fails);
   tcase_add_test (test_case,
@@ -3079,6 +3341,7 @@ rgacompositor_suite (void)
   tcase_add_test (test_case, test_allocator_finalizes_after_composed_teardown);
   tcase_add_test (test_case, test_pad_factory_and_property_contract);
   tcase_add_test (test_case, test_blend_colorimetry_reaches_improcess);
+  tcase_add_test (test_case, test_inset_alpha_reaches_improcess_destination);
   tcase_add_test (test_case, test_primary_color_survives_unconstrained_output);
   tcase_add_test (test_case, test_unconfigured_primary_uses_parent_caps_fallback);
   tcase_add_test (test_case, test_blend_rejects_unrepresentable_colorimetry);
@@ -3129,6 +3392,8 @@ rgacompositor_suite (void)
   tcase_add_test (test_case, test_hidden_inset_is_never_touched);
   tcase_add_test (test_case,
       test_repeated_main_leaves_the_queued_picture_alone);
+  tcase_add_test (test_case, test_timed_zorder_with_inset_alone);
+  tcase_add_test (test_case, test_timed_zorder_without_inset_alone);
   tcase_add_test (test_case, test_timed_reveal_of_the_main_does_not_stall);
   tcase_add_test (test_case, test_timed_return_from_nothing_does_not_stall);
   tcase_add_test (test_case, test_timed_hide_at_start_does_not_flash_the_inset);

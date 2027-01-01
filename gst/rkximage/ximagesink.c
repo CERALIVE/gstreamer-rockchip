@@ -439,9 +439,9 @@ check_fbc (GstRkXImageSink * self, drmModePlane * plane, guint32 drmfmt,
     for (j = 0; j < header->count_modifiers; j++) {
       struct drm_format_modifier *mod = &modifiers[j];
 
-      if ((i < mod->offset) || (i > mod->offset + 63))
+      if ((i < mod->offset) || (i - mod->offset >= 64))
         continue;
-      if (!(mod->formats & (1 << (i - mod->offset))))
+      if (!(mod->formats & (1ULL << (i - mod->offset))))
         continue;
 
       if (mod->modifier == DRM_AFBC_MODIFIER)
@@ -1233,6 +1233,8 @@ gst_x_image_sink_ximage_put (GstRkXImageSink * ximagesink, GstBuffer * buf)
   }
 
   gst_video_sink_center_rect (src, dst, &result, TRUE);
+  if (!ximagesink->keep_aspect)
+    result = dst;
 
   result.x += ximagesink->render_rect.x;
   result.y += ximagesink->render_rect.y;

@@ -1,5 +1,5 @@
 project('gst-plugins-bad', 'c',
-  version : '1.14.4',
+  version : '1.15.0',
   license : 'LGPL',
   meson_version : '>= 0.47',
   default_options : [ 'warning_level=2',
@@ -7,12 +7,12 @@ project('gst-plugins-bad', 'c',
 
 gst_version = meson.project_version()
 version_arr = gst_version.split('.')
-gst_version_major = version_arr[0].to_int()
 gst_version_minor = version_arr[1].to_int()
 gst_version_micro = version_arr[2].to_int()
 
 glib_req = '>= 2.32'
-gst_req = '>= @0@.@1@.0'.format(gst_version_major, gst_version_minor)
+# The fork version does not set the minimum GStreamer version.
+gst_req = '>= 1.14.0'
 
 api_version = '1.0'
 soversion = 0

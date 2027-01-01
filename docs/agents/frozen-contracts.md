@@ -23,6 +23,14 @@ The following are compatibility contracts, not cleanup opportunities:
   `height` keep their names, types, defaults, ranges, and enum nicks. The
   inherited fork spelling is `bitrate`, not the historical Radxa `bps` spelling;
   consumer migration is a separate release prerequisite.
+- **H.264 profile [EXISTS]:** 1.15 adds `constrained-baseline` to the source
+  template. The existing `profile=baseline` setting publishes that value
+  because MPP sets both constraint flags. Main and High publish `main` and
+  `high`. The profile property values and default are unchanged.
+- **H.264 level [EXISTS]:** 1.15 appends `auto` to `level`. It selects the
+  lowest fitting level at format negotiation. A live bitrate increase can
+  raise it, but lowering the bitrate does not lower it. Level 4 remains the
+  default. Numeric settings still act as minimum levels.
 - **Decoder properties:** `mppvideodec` keeps `format`, `width`, and `height`;
   `mppjpegdec` keeps NV12 output. The four used elements remain at least
   `GST_RANK_MARGINAL`; `mppjpegdec` remains rank 257.

@@ -103,6 +103,12 @@ G_DEFINE_ABSTRACT_TYPE (GstMppEnc, gst_mpp_enc, GST_TYPE_VIDEO_ENCODER);
 #define MPP_ENC_RESTART_BUDGET 3
 #define MPP_ENC_RESTART_WINDOW_US (10 * G_USEC_PER_SEC)
 
+#define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
+#define MPP_ENC_LIVE_NO_PROGRESS_US (2 * G_USEC_PER_SEC)
+#define MPP_ENC_SUBMIT_PAUSE_US (40 * G_TIME_SPAN_MILLISECOND)
+/* A control call gets this long even late in a silent stretch. */
+#define MPP_ENC_CONTROL_MIN_US (1 * G_USEC_PER_SEC)
+
 /* Input isn't ARM AFBC by default */
 static GstVideoFormat DEFAULT_PROP_ARM_AFBC = FALSE;
 
@@ -192,6 +198,7 @@ gst_mpp_enc_cfg_set_s32 (GstMppEnc * self, const gchar * key, gint value)
     self->cfg_error = TRUE;
     return FALSE;
   }
+  gst_structure_set (self->settings, key, G_TYPE_INT, value, NULL);
   return TRUE;
 }
 
@@ -203,6 +210,7 @@ gst_mpp_enc_cfg_set_u32 (GstMppEnc * self, const gchar * key, guint value)
     self->cfg_error = TRUE;
     return FALSE;
   }
+  gst_structure_set (self->settings, key, G_TYPE_UINT, value, NULL);
   return TRUE;
 }
 
@@ -793,14 +801,12 @@ gst_mpp_enc_scale_bitrate (guint bps, guint numerator, guint denominator)
 
 /*
  * The encode geometry, output framerate and peak bitrate a codec subclass has
- * to size its declared level against, derived exactly as the config writes
- * below derive them -- same auto-bitrate sentinel, same fps-out decimation,
- * same bps_max fallback -- so a level check cannot disagree with the numbers
- * MPP is actually handed.
+ * to size its declared level against, using the same auto-bitrate sentinel,
+ * fps-out decimation and bps_max fallback as the config writes below.
  *
  * The framerate is reported as the exact rational, not as the rounded integer
  * the automatic bitrate is sized with. Rounding it would hide every violation
- * that sits between two whole framerates, and MPP is given the rational too.
+ * that sits between two whole framerates. Only MPP gets the approximation.
  *
  * A zero bitrate means MPP is given no rate target at all (fixed-QP, or a
  * geometry too incomplete to derive one), so no level's bitrate limit applies.
@@ -820,7 +826,7 @@ gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
   rate->width = GST_VIDEO_INFO_WIDTH (&self->info);
   rate->height = GST_VIDEO_INFO_HEIGHT (&self->info);
 
-  /* Exactly the rc:fps_out_num / rc:fps_out_denorm pair written below. */
+  /* Keep the exact output rate for level checks. */
   if (self->fps_out > 0) {
     rate->fps_n = self->fps_out;
     rate->fps_d = 1;
@@ -840,6 +846,85 @@ gst_mpp_enc_snapshot_rate_info (GstVideoEncoder * encoder,
   else
     rate->bitrate = self->bps_max ? self->bps_max :
         (guint) gst_mpp_enc_scale_bitrate (bps, 17, 16);
+}
+
+typedef struct
+{
+  GstMppEnc *self;
+  GMutex mutex;
+  GCond cond;
+  gint64 deadline;
+  gboolean returned;
+} GstMppEncControlWatch;
+
+/* Must not take the stream lock or the encoder mutex: the stuck caller may
+ * hold both. */
+static gpointer
+gst_mpp_enc_watch_control (gpointer data)
+{
+  GstMppEncControlWatch *watch = data;
+  gboolean stuck;
+
+  g_mutex_lock (&watch->mutex);
+  while (!watch->returned &&
+      g_cond_wait_until (&watch->cond, &watch->mutex, watch->deadline));
+  stuck = !watch->returned;
+  g_mutex_unlock (&watch->mutex);
+
+  if (stuck)
+    GST_ELEMENT_ERROR (watch->self, STREAM, ENCODE,
+        ("encoder returned nothing for 2 s"),
+        ("a control call has not returned, %d pictures pending",
+            GST_MPP_ENC_PENDING (watch->self)));
+  return GINT_TO_POINTER (stuck);
+}
+
+/*
+ * MPP hands a live control to its encoder thread and waits without a limit.
+ * The caller holds the stream lock, so when that thread is stuck the output
+ * loop cannot report the stall. Watch the call from a second thread instead.
+ *
+ * The watch lives in this frame, which a stuck call keeps valid, and the caller
+ * keeps the element alive. If the call never returns, the thread has already
+ * posted its one error and exited.
+ */
+static MPP_RET
+gst_mpp_enc_control (GstMppEnc * self, MpiCmd cmd, MppParam param)
+{
+  GstMppEncControlWatch watch = { 0, };
+  gint64 now = g_get_monotonic_time ();
+  GThread *thread;
+  MPP_RET ret;
+
+  /* One failure gives one error. A context restart is not watched. */
+  if (self->task_ret != GST_FLOW_OK || self->restarting)
+    return self->mpi->control (self->mpp_ctx, cmd, param);
+
+  /* The held stream lock keeps last_progress still. It is stale when idle. */
+  watch.self = self;
+  watch.deadline = MAX (now + MPP_ENC_CONTROL_MIN_US,
+      (GST_MPP_ENC_PENDING (self) ? self->last_progress : now) +
+      MPP_ENC_LIVE_NO_PROGRESS_US);
+  g_mutex_init (&watch.mutex);
+  g_cond_init (&watch.cond);
+  thread = g_thread_try_new ("mpp-enc-watch", gst_mpp_enc_watch_control,
+      &watch, NULL);
+  if (!thread)
+    GST_WARNING_OBJECT (self, "cannot watch an MPP control call");
+
+  ret = self->mpi->control (self->mpp_ctx, cmd, param);
+
+  if (thread) {
+    g_mutex_lock (&watch.mutex);
+    watch.returned = TRUE;
+    g_cond_signal (&watch.cond);
+    g_mutex_unlock (&watch.mutex);
+    if (g_thread_join (thread))
+      g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
+  }
+  g_cond_clear (&watch.cond);
+  g_mutex_clear (&watch.mutex);
+  return ret;
 }
 
 /*
@@ -864,7 +949,7 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
 
   if (num_temporal_layers < 2) {
     /* NULL ref cfg restores MPP's default (flat IPPP) references. */
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, NULL)) {
+    if (gst_mpp_enc_control (self, MPP_ENC_SET_REF_CFG, NULL)) {
       GST_ERROR_OBJECT (self, "failed to reset reference cfg");
       return FALSE;
     }
@@ -876,7 +961,8 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
     GST_ERROR_OBJECT (self, "failed to allocate a reference cfg");
     return FALSE;
   }
-  mpp_enc_ref_cfg_reset (self->ref_cfg);
+  if (mpp_enc_ref_cfg_reset (self->ref_cfg))
+    return FALSE;
 
   memset (lt_ref, 0, sizeof (lt_ref));
   memset (st_ref, 0, sizeof (st_ref));
@@ -957,24 +1043,54 @@ gst_mpp_enc_apply_ref_cfg (GstVideoEncoder * encoder, guint num_temporal_layers)
       break;
   }
 
-  mpp_enc_ref_cfg_set_cfg_cnt (self->ref_cfg, lt_cnt, st_cnt);
-  if (lt_cnt)
-    mpp_enc_ref_cfg_add_lt_cfg (self->ref_cfg, lt_cnt, lt_ref);
-  if (st_cnt)
-    mpp_enc_ref_cfg_add_st_cfg (self->ref_cfg, st_cnt, st_ref);
-
-  if (mpp_enc_ref_cfg_check (self->ref_cfg)) {
+  if (mpp_enc_ref_cfg_set_cfg_cnt (self->ref_cfg, lt_cnt, st_cnt) ||
+      (lt_cnt && mpp_enc_ref_cfg_add_lt_cfg (self->ref_cfg, lt_cnt, lt_ref)) ||
+      (st_cnt && mpp_enc_ref_cfg_add_st_cfg (self->ref_cfg, st_cnt, st_ref)) ||
+      mpp_enc_ref_cfg_check (self->ref_cfg)) {
     GST_ERROR_OBJECT (self, "temporal-layer ref cfg check failed");
     return FALSE;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, self->ref_cfg)) {
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_REF_CFG, self->ref_cfg)) {
     GST_ERROR_OBJECT (self, "failed to set temporal-layer ref cfg");
     return FALSE;
   }
 
   GST_INFO_OBJECT (self, "temporal layers: tsvc%u enabled",
       num_temporal_layers);
+  return TRUE;
+}
+
+/* MPP multiplies bitrate by denominator in 32 bits: 40 fits 107 Mbps (100 x 17/16). */
+static void
+gst_mpp_enc_rc_fps (gint * num, gint * den)
+{
+  gint64 n = *num, d = *den, best_error = G_MAXINT64;
+  gint q;
+
+  if (d <= 40)
+    return;
+
+  for (q = 1; q <= 40; q++) {
+    gint64 p = MAX (1, (n * q + d / 2) / d);
+    gint64 error = ABS (n * q - p * d);
+
+    if (q == 1 || error * *den < best_error * q) {
+      *num = p;
+      *den = q;
+      best_error = error;
+    }
+  }
+}
+
+static gboolean
+gst_mpp_enc_commit_settings (GstMppEnc * self)
+{
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_CFG, self->mpp_cfg))
+    return FALSE;
+
+  gst_clear_structure (&self->applied_settings);
+  self->applied_settings = gst_structure_copy (self->settings);
   return TRUE;
 }
 
@@ -1037,9 +1153,6 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
   self->ref_dirty = FALSE;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
 
-  if (applied)
-    *applied = TRUE;
-
   /* Resolve the auto sentinel into the snapshot only. self->bps must keep its
    * 0, or the first geometry the encoder sees becomes the permanent target. */
   fps_out = gst_mpp_enc_effective_fps_out (&properties);
@@ -1055,36 +1168,6 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
       && !configure_codec_properties (encoder, codec_snapshot))
     codec_error = TRUE;
 
-  /* Apply a pending temporal-layer reference-structure change before the rest
-   * of the config; the ref cfg governs the GOP structure the RC then sizes to.
-   *
-   * A refusal fails the whole apply. Discarding it would leave MPP encoding
-   * with the PREVIOUS reference structure while the element reports the
-   * requested layer count, and the rate controller would then be sized against
-   * a GOP that does not exist. The request stays outstanding -- ref_dirty was
-   * cleared optimistically with the snapshot -- so the next apply retries it
-   * rather than abandoning the transition; prop_dirty has to come back with it,
-   * because the next apply short-circuits on prop_dirty alone. */
-  if (properties.ref_dirty
-      && !gst_mpp_enc_apply_ref_cfg (encoder, properties.num_temporal_layers)) {
-    GST_ERROR_OBJECT (self, "MPP refused the temporal-layer reference cfg for "
-        "%u layers; retrying on the next apply",
-        properties.num_temporal_layers);
-    GST_MPP_ENC_PROP_LOCK (encoder);
-    self->ref_dirty = TRUE;
-    self->prop_dirty = TRUE;
-    GST_MPP_ENC_PROP_UNLOCK (encoder);
-    return FALSE;
-  }
-
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_SEI_CFG,
-          &properties.sei_mode))
-    GST_WARNING_OBJECT (self, "failed to set sei mode");
-
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_HEADER_MODE,
-          &properties.header_mode))
-    GST_WARNING_OBJECT (self, "failed to set header mode");
-
   gst_mpp_enc_cfg_set_s32 (self, "rc:gop",
       properties.gop < 0 ? fps_out : properties.gop);
   gst_mpp_enc_cfg_set_u32 (self, "rc:max_reenc_times", properties.max_reenc);
@@ -1092,25 +1175,21 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
 
   if (!properties.bps || properties.rc_mode == MPP_ENC_RC_MODE_FIXQP) {
     /* BPS settings are ignored */
-  } else if (properties.rc_mode == MPP_ENC_RC_MODE_CBR) {
-    /* CBR mode has narrow bound */
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_target", properties.bps);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", properties.bps_max ?
-        (gint) properties.bps_max :
-        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16));
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_min", properties.bps_min ?
-        (gint) properties.bps_min :
-        gst_mpp_enc_scale_bitrate (properties.bps, 15, 16));
   } else {
-    /* MPP_ENC_RC_MODE_VBR/MPP_ENC_RC_MODE_AVBR */
-    /* VBR mode has wide bound */
+    const gint max_peak = 100 * 1024 * 1024 - 1;
+    gint peak = properties.bps_max ? (gint) properties.bps_max :
+        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16);
+    guint min_ratio = properties.rc_mode == MPP_ENC_RC_MODE_CBR ? 15 : 1;
+
+    /* MPP 1.1.0 restores all three rates if the peak exceeds its limit. */
+    if (properties.bps <= (guint) max_peak)
+      peak = MIN (peak, max_peak);
+
     gst_mpp_enc_cfg_set_s32 (self, "rc:bps_target", properties.bps);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", properties.bps_max ?
-        (gint) properties.bps_max :
-        gst_mpp_enc_scale_bitrate (properties.bps, 17, 16));
+    gst_mpp_enc_cfg_set_s32 (self, "rc:bps_max", peak);
     gst_mpp_enc_cfg_set_s32 (self, "rc:bps_min", properties.bps_min ?
         (gint) properties.bps_min :
-        gst_mpp_enc_scale_bitrate (properties.bps, 1, 16));
+        gst_mpp_enc_scale_bitrate (properties.bps, min_ratio, 16));
   }
 
   /* Output framerate (for runtime decimation) */
@@ -1118,8 +1197,11 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
     gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", properties.fps_out);
     gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", 1);
   } else {
-    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", properties.fps_n);
-    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", properties.fps_d);
+    gint num = properties.fps_n, den = properties.fps_d;
+
+    gst_mpp_enc_rc_fps (&num, &den);
+    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", num);
+    gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", den);
   }
 
   /* Frame drop mode */
@@ -1159,31 +1241,82 @@ gst_mpp_enc_apply_properties_full (GstVideoEncoder * encoder,
    * part of the pinned MPP's config surface, and gst_mpp_enc_cfg_set_* now
    * reports a build that disagrees rather than letting the write vanish. */
   gst_mpp_enc_cfg_set_s32 (self, "tune:scene_mode", properties.scene_mode);
-  gst_mpp_enc_cfg_set_s32 (self, "tune:anti_flicker_str",
-      properties.anti_flicker);
+  /* Before MPP 1.1.0 only the old name works, even when both are accepted. */
+  if (self->anti_flicker_key) {
+    gst_mpp_enc_cfg_set_s32 (self, self->anti_flicker_key,
+        properties.anti_flicker);
+  } else if (mpp_enc_cfg_set_s32 (self->mpp_cfg, "tune:anti_flicker_str",
+          properties.anti_flicker) == MPP_OK) {
+    self->anti_flicker_key = "tune:anti_flicker_str";
+    gst_structure_set (self->settings, self->anti_flicker_key, G_TYPE_INT,
+        properties.anti_flicker, NULL);
+  } else {
+    self->anti_flicker_key = "tune:atf_str";
+    gst_mpp_enc_cfg_set_s32 (self, self->anti_flicker_key,
+        properties.anti_flicker);
+  }
 
   if (self->cfg_error) {
     GST_ERROR_OBJECT (self, "refusing to apply a config MPP partly rejected");
-    return FALSE;
+    goto retry;
   }
 
   if (codec_error) {
     GST_ERROR_OBJECT (self, "refusing to apply a config the codec cannot "
         "express");
-    return FALSE;
+    goto retry;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg)) {
+  /* Validate the entire snapshot before changing live controls. Reference
+   * structure must precede SET_CFG because it determines GOP sizing. */
+  if (properties.ref_dirty
+      && !gst_mpp_enc_apply_ref_cfg (encoder, properties.num_temporal_layers)) {
+    GST_ERROR_OBJECT (self, "MPP refused the temporal-layer reference cfg for "
+        "%u layers; retrying on the next apply",
+        properties.num_temporal_layers);
+    goto retry;
+  }
+
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_SEI_CFG, &properties.sei_mode)) {
+    GST_WARNING_OBJECT (self, "failed to set sei mode");
+    goto retry;
+  }
+
+  if (gst_mpp_enc_control (self, MPP_ENC_SET_HEADER_MODE,
+          &properties.header_mode)) {
+    GST_WARNING_OBJECT (self, "failed to set header mode");
+    goto retry;
+  }
+
+  if (!gst_mpp_enc_commit_settings (self)) {
     GST_WARNING_OBJECT (self, "failed to set enc cfg");
-    return FALSE;
+    goto retry;
   }
 
+  self->applied_header = properties.header_mode;
+  self->applied_sei = properties.sei_mode;
+  self->applied_layers = properties.num_temporal_layers;
+  self->applied_may_drop = properties.drop_mode != 0 ||
+      properties.super_mode == MPP_ENC_RC_SUPER_FRM_DROP ||
+      (properties.fps_out > 0 &&
+      (gint64) properties.fps_out * properties.fps_d < properties.fps_n);
+  if (applied)
+    *applied = TRUE;
   if (properties.fps_out > 0)
     gst_mpp_enc_update_latency (encoder, properties.fps_out, 1);
   else
     gst_mpp_enc_update_latency (encoder, properties.fps_n, properties.fps_d);
 
   return TRUE;
+
+retry:
+  GST_MPP_ENC_PROP_LOCK (encoder);
+  /* A restart restores only committed controls. Preserve this request and
+   * any newer setter that ran after the snapshot. */
+  self->ref_dirty |= properties.ref_dirty;
+  self->prop_dirty = TRUE;
+  GST_MPP_ENC_PROP_UNLOCK (encoder);
+  return FALSE;
 }
 
 gboolean
@@ -1218,8 +1351,6 @@ gst_mpp_enc_set_src_caps (GstVideoEncoder * encoder, GstCaps * caps)
 static gboolean gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder);
 static gboolean gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder);
 
-#define MPP_ENC_DRAIN_NO_PROGRESS_US (100 * 1000)
-
 static gboolean
 gst_mpp_enc_configure_context (GstMppEnc * self)
 {
@@ -1251,6 +1382,77 @@ gst_mpp_enc_discard_submitted_frames (GstVideoEncoder * encoder)
 }
 
 static gboolean
+gst_mpp_enc_restore_settings (GstVideoEncoder * encoder)
+{
+  GstMppEnc *self = GST_MPP_ENC (encoder);
+  GstStructure *settings = self->applied_settings;
+  MppEncCfg fresh = NULL;
+  gint i;
+
+  if (!settings || mpp_enc_cfg_init (&fresh))
+    return FALSE;
+  if (self->mpi->control (self->mpp_ctx, MPP_ENC_GET_CFG, fresh))
+    goto failed;
+
+  /* Rewriting equal values on the old object cannot rearm MPP's flags. */
+  for (i = 0; i < gst_structure_n_fields (settings); i++) {
+    const gchar *key = gst_structure_nth_field_name (settings, i);
+    const GValue *value = gst_structure_get_value (settings, key);
+    MPP_RET ret = G_VALUE_HOLDS_INT (value) ?
+        mpp_enc_cfg_set_s32 (fresh, key, g_value_get_int (value)) :
+        mpp_enc_cfg_set_u32 (fresh, key, g_value_get_uint (value));
+    if (ret != MPP_OK)
+      goto failed;
+  }
+
+  if (!gst_mpp_enc_apply_ref_cfg (encoder, self->applied_layers) ||
+      self->mpi->control (self->mpp_ctx, MPP_ENC_SET_SEI_CFG,
+          &self->applied_sei) ||
+      self->mpi->control (self->mpp_ctx, MPP_ENC_SET_HEADER_MODE,
+          &self->applied_header) ||
+      self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, fresh))
+    goto failed;
+
+  mpp_enc_cfg_deinit (self->mpp_cfg);
+  self->mpp_cfg = fresh;
+  gst_structure_free (self->settings);
+  self->settings = gst_structure_copy (settings);
+  return TRUE;
+
+failed:
+  mpp_enc_cfg_deinit (fresh);
+  return FALSE;
+}
+
+/* MPP owns an accepted input until it returns the packet for that picture.
+ * A failed encode omits KEY_INPUT_FRAME, so use the PTS set at submission. */
+static void
+gst_mpp_enc_release_input (GstMppEnc * self, MppPacket packet)
+{
+  MppFrame frame = NULL;
+  GList *link;
+
+  if (mpp_meta_get_frame (mpp_packet_get_meta (packet), KEY_INPUT_FRAME,
+          &frame))
+    frame = (MppFrame) (gintptr) mpp_packet_get_pts (packet);
+
+  link = g_list_find (self->submitted, frame);
+  if (link) {
+    self->submitted = g_list_delete_link (self->submitted, link);
+    mpp_frame_deinit (&frame);
+  }
+}
+
+/* MPP frees the inputs it still holds, so only forget them here. */
+static void
+gst_mpp_enc_destroy_context (GstMppEnc * self)
+{
+  mpp_destroy (self->mpp_ctx);
+  g_list_free (self->submitted);
+  self->submitted = NULL;
+}
+
+static gboolean
 gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
     MPP_RET error)
 {
@@ -1258,7 +1460,6 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
   gint64 now = g_get_monotonic_time ();
   MppPacket packet = NULL;
   gint64 deadline;
-  guint layers;
 
   if (!self->restart_window_started ||
       now - self->restart_window_started >= MPP_ENC_RESTART_WINDOW_US) {
@@ -1270,7 +1471,7 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
     GST_ELEMENT_ERROR (self, STREAM, ENCODE,
         ("encoder restart budget exhausted"),
         ("%s returned MPP error %d", operation, error));
-    self->task_ret = GST_FLOW_ERROR;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     return FALSE;
   }
 
@@ -1287,40 +1488,31 @@ gst_mpp_enc_restart_context (GstVideoEncoder * encoder, const gchar * operation,
       g_usleep (1000);
       continue;
     }
-    {
-      MppFrame input_frame;
-      MppMeta meta = mpp_packet_get_meta (packet);
-      if (!mpp_meta_get_frame (meta, KEY_INPUT_FRAME, &input_frame))
-        mpp_frame_deinit (&input_frame);
-    }
+    gst_mpp_enc_release_input (self, packet);
     mpp_packet_deinit (&packet);
   }
   gst_mpp_enc_discard_submitted_frames (encoder);
 
-  mpp_destroy (self->mpp_ctx);
+  gst_mpp_enc_destroy_context (self);
   self->mpp_ctx = NULL;
   self->mpi = NULL;
   if (mpp_create (&self->mpp_ctx, &self->mpi) ||
       !gst_mpp_enc_configure_context (self) ||
-      self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg)) {
+      !gst_mpp_enc_restore_settings (encoder)) {
+    if (self->mpp_ctx)
+      mpp_destroy (self->mpp_ctx);
+    self->mpp_ctx = NULL;
+    self->mpi = NULL;
+    self->restarting = FALSE;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     GST_ELEMENT_ERROR (self, STREAM, ENCODE, ("failed to restart MPP encoder"),
         ("%s returned MPP error %d", operation, error));
-    self->task_ret = GST_FLOW_ERROR;
-    self->restarting = FALSE;
     return FALSE;
   }
 
-  self->mpi->control (self->mpp_ctx, MPP_ENC_SET_SEI_CFG, &self->sei_mode);
-  self->mpi->control (self->mpp_ctx, MPP_ENC_SET_HEADER_MODE,
-      &self->header_mode);
   GST_MPP_ENC_PROP_LOCK (encoder);
-  layers = self->num_temporal_layers;
   self->encoder_restarts++;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
-  if (layers >= 2)
-    self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, self->ref_cfg);
-  else
-    self->mpi->control (self->mpp_ctx, MPP_ENC_SET_REF_CFG, NULL);
 
   gst_mpp_enc_update_latency (encoder, GST_VIDEO_INFO_FPS_N (&self->info),
       GST_VIDEO_INFO_FPS_D (&self->info));
@@ -1340,7 +1532,7 @@ gst_mpp_enc_handle_runtime_error (GstVideoEncoder * encoder,
   if (error == MPP_ERR_TIMEOUT || error == MPP_NOK)
     return FALSE;
   if (self->restarting || GST_MPP_ENC_FLUSHING (encoder)) {
-    self->task_ret = GST_FLOW_ERROR;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
     return FALSE;
   }
   restarted = gst_mpp_enc_restart_context (encoder, operation, error);
@@ -1351,7 +1543,8 @@ gst_mpp_enc_handle_runtime_error (GstVideoEncoder * encoder,
    * fault would read as UNATTRIBUTED. Re-resolving here is safe because the
    * new session was just opened by this very thread; the bridge unions the
    * result rather than replacing it, so a summary read that misses an
-   * already-known session cannot un-own it. */
+   * already-known session cannot un-own it. Faults on the closed session no
+   * longer count, or this failure would ask for a second restart. */
   if (restarted && self->fault_bridge)
     gst_mpp_fault_bridge_resolve_sessions (self->fault_bridge,
         GST_OBJECT (self));
@@ -1361,7 +1554,7 @@ gst_mpp_enc_handle_runtime_error (GstVideoEncoder * encoder,
 
 /* Drains the kernel fault bridge and, when enough faults inside the window
  * were attributed to one of this element's own MPP sessions, drives the
- * UNCHANGED restart path above.
+ * restart path above.
  *
  * MPP_ERR_VPUHW is not a fabricated status: it is libmpp's own 'VPU hardware
  * error', which is exactly what the kernel's mpp_task_error reports, and it
@@ -1429,40 +1622,59 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
 {
   GstMppEnc *self = GST_MPP_ENC (encoder);
   GstFlowReturn result;
-  gint64 no_progress_deadline;
   gboolean fully_drained;
+  gint outstanding = 0;
 
   GST_DEBUG_OBJECT (self, "resetting");
+
+  if (final)
+    self->stopping = TRUE;
+  else if (self->stopping)
+    return drain ? GST_FLOW_FLUSHING : GST_FLOW_OK;
 
   /* MPP cannot reset without draining. Publish that policy under the stream
    * lock before GST_MPP_ENC_LOCK drops it: otherwise the output task can see
    * flushing without draining and discard an EOS packet in that window. */
   self->draining = TRUE;
+  /* Flush and stop reserve half their budget for packets released by reset. */
+  self->drain_limit = drain ? MPP_ENC_LIVE_NO_PROGRESS_US :
+      MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
+  self->drain_deadline = g_get_monotonic_time () + self->drain_limit;
 
   /* Publish before taking mutex: handle_frame may be waiting for capacity. */
   g_atomic_int_set (&self->flushing, TRUE);
   GST_MPP_ENC_BROADCAST (encoder);
   GST_MPP_ENC_LOCK (encoder);
 
+  if (!final && self->stopping) {
+    GST_MPP_ENC_UNLOCK (encoder);
+    return drain ? GST_FLOW_FLUSHING : GST_FLOW_OK;
+  }
   gst_mpp_enc_stop_task (encoder, self->draining);
 
-  g_atomic_int_set (&self->flushing, final);
-  self->draining = FALSE;
+  /* Only EOS and format changes may deliver packets released by reset. */
+  self->draining = drain && !self->stopping;
 
-  self->task_ret = GST_FLOW_OK;
+  if (!self->mpi) {
+    result = drain ? GST_FLOW_ERROR : GST_FLOW_OK;
+    goto clear_queue;
+  }
+  g_atomic_int_set (&self->task_ret, GST_FLOW_OK);
   self->mpi->reset (self->mpp_ctx);
 
-  /* MPP leaves encoder output queued across reset. Drain through the normal
-   * output path so stale packets cannot be assigned to the next session. */
-  no_progress_deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
-  while (g_get_monotonic_time () < no_progress_deadline) {
-    if (gst_mpp_enc_poll_packet_locked (encoder)) {
-      no_progress_deadline =
+  /* MPP can leave packets queued across reset, even after an empty poll. */
+  if (drain)
+    self->drain_deadline =
+        g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
+  else
+    self->drain_deadline += MPP_ENC_DRAIN_NO_PROGRESS_US / 2;
+  do {
+    if (gst_mpp_enc_poll_packet_locked (encoder))
+      self->drain_deadline =
           g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
-      continue;
-    }
-    g_usleep (1000);
-  }
+    else if (g_get_monotonic_time () < self->drain_deadline)
+      g_usleep (1000);
+  } while (self->mpi && g_get_monotonic_time () < self->drain_deadline);
 
   result = self->task_ret;
   fully_drained = GST_MPP_ENC_PENDING (encoder) == 0 && self->frames == NULL;
@@ -1473,8 +1685,17 @@ gst_mpp_enc_reset (GstVideoEncoder * encoder, gboolean drain, gboolean final)
     result = GST_FLOW_ERROR;
   }
 
-  self->task_ret = GST_FLOW_OK;
-  GST_MPP_ENC_SET_PENDING (encoder, 0);
+  /* Unsubmitted pictures can be cancelled. Submitted pictures still own
+   * their packets: refuse reuse until a later flush collects them. */
+  outstanding =
+      GST_MPP_ENC_PENDING (encoder) - (gint) g_list_length (self->frames);
+  if (self->mpi)
+    g_atomic_int_set (&self->task_ret,
+        outstanding ? GST_FLOW_ERROR : GST_FLOW_OK);
+clear_queue:
+  self->draining = FALSE;
+  g_atomic_int_set (&self->flushing, self->stopping);
+  GST_MPP_ENC_SET_PENDING (encoder, outstanding);
 
   if (self->frames) {
     g_list_free (self->frames);
@@ -1522,10 +1743,14 @@ gst_mpp_enc_start (GstVideoEncoder * encoder)
   if (self->mpi->control (self->mpp_ctx, MPP_ENC_GET_CFG, self->mpp_cfg))
     goto err_deinit_cfg;
 
-  self->task_ret = GST_FLOW_OK;
+  g_atomic_int_set (&self->task_ret, GST_FLOW_OK);
   GST_MPP_ENC_PROP_LOCK (encoder);
   self->input_state = NULL;
+  self->ref_dirty = self->num_temporal_layers >= 2;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
+  self->settings = gst_structure_new_empty ("mpp-settings");
+  self->admitted_generation = g_atomic_int_get (&self->flush_generation);
+  self->stopping = FALSE;
   g_atomic_int_set (&self->flushing, FALSE);
   GST_MPP_ENC_SET_PENDING (encoder, 0);
   self->frames = NULL;
@@ -1535,9 +1760,6 @@ gst_mpp_enc_start (GstVideoEncoder * encoder)
   g_atomic_int_set (&self->force_idr_pending, FALSE);
 
   g_mutex_init (&self->mutex);
-
-  g_mutex_init (&self->event_mutex);
-  g_cond_init (&self->event_cond);
 
   /* After gst_mpp_enc_configure_context(), so mpp_init() has opened
    * /dev/mpp_service and the kernel session this element owns is already
@@ -1582,11 +1804,10 @@ gst_mpp_enc_stop (GstVideoEncoder * encoder)
   gst_mpp_fault_bridge_free (self->fault_bridge);
   self->fault_bridge = NULL;
 
-  g_cond_clear (&self->event_cond);
-  g_mutex_clear (&self->event_mutex);
-
   g_mutex_clear (&self->mutex);
 
+  gst_clear_structure (&self->settings);
+  gst_clear_structure (&self->applied_settings);
   mpp_enc_cfg_deinit (self->mpp_cfg);
   if (self->ref_cfg) {
     mpp_enc_ref_cfg_deinit (&self->ref_cfg);
@@ -1594,7 +1815,8 @@ gst_mpp_enc_stop (GstVideoEncoder * encoder)
   }
   mpp_frame_set_buffer (self->mpp_frame, NULL);
   mpp_frame_deinit (&self->mpp_frame);
-  mpp_destroy (self->mpp_ctx);
+  if (self->mpp_ctx)
+    gst_mpp_enc_destroy_context (self);
 
   gst_object_unref (self->allocator);
 
@@ -1613,8 +1835,15 @@ gst_mpp_enc_stop (GstVideoEncoder * encoder)
 static gboolean
 gst_mpp_enc_flush (GstVideoEncoder * encoder)
 {
+  GstMppEnc *self = GST_MPP_ENC (encoder);
+  gint generation = g_atomic_int_get (&self->flush_generation);
+  GstFlowReturn result;
+
   GST_DEBUG_OBJECT (encoder, "flushing");
-  return gst_mpp_enc_reset (encoder, FALSE, FALSE) == GST_FLOW_OK;
+  result = gst_mpp_enc_reset (encoder, FALSE, FALSE);
+  /* A poll error ends this flush too. task_ret guards unfinished pictures. */
+  self->admitted_generation = generation;
+  return result == GST_FLOW_OK;
 }
 
 static GstFlowReturn
@@ -1656,9 +1885,13 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   GstVideoCodecState *old_state;
   MppFrameFormat format;
   gint width, height, hstride, vstride, rotation, prop_width, prop_height;
+  gint num, den;
   gboolean arm_afbc;
   gboolean had_old_state;
   gboolean has_colorimetry;
+
+  if (self->stopping || !self->mpi)
+    return FALSE;
 
   GST_DEBUG_OBJECT (self, "setting format: %" GST_PTR_FORMAT, state->caps);
 
@@ -1672,7 +1905,8 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   GST_MPP_ENC_PROP_UNLOCK (encoder);
 
   if (old_state) {
-    if (gst_mpp_enc_reset (encoder, TRUE, FALSE) != GST_FLOW_OK)
+    if (gst_mpp_enc_reset (encoder, TRUE, FALSE) != GST_FLOW_OK
+        || self->stopping)
       return FALSE;
 
     GST_MPP_ENC_PROP_LOCK (encoder);
@@ -1695,6 +1929,7 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
       gst_structure_has_field (gst_caps_get_structure (state->caps, 0),
       "colorimetry");
   if (!has_colorimetry && had_old_state) {
+    gst_structure_remove_all_fields (self->settings);
     mpp_enc_cfg_deinit (self->mpp_cfg);
     self->mpp_cfg = NULL;
     if (mpp_enc_cfg_init (&self->mpp_cfg) ||
@@ -1785,30 +2020,33 @@ gst_mpp_enc_set_format (GstVideoEncoder * encoder, GstVideoCodecState * state)
   gst_mpp_enc_cfg_set_s32 (self, "prep:width", width);
   gst_mpp_enc_cfg_set_s32 (self, "prep:height", height);
 
+  num = GST_VIDEO_INFO_FPS_N (info);
+  den = GST_VIDEO_INFO_FPS_D (info);
+  gst_mpp_enc_rc_fps (&num, &den);
   gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_flex", 0);
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_num", GST_VIDEO_INFO_FPS_N (info));
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_denorm",
-      GST_VIDEO_INFO_FPS_D (info));
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_num", num);
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_in_denorm", den);
   gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_flex", 0);
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", GST_VIDEO_INFO_FPS_N (info));
-  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm",
-      GST_VIDEO_INFO_FPS_D (info));
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_num", num);
+  gst_mpp_enc_cfg_set_s32 (self, "rc:fps_out_denorm", den);
 
   return gst_mpp_enc_apply_strides (encoder, hstride, vstride);
 }
 
 static gboolean
-gst_mpp_enc_drain_resolution_boundary (GstVideoEncoder * encoder)
+gst_mpp_enc_drain_geometry (GstVideoEncoder * encoder)
 {
   GstMppEnc *self = GST_MPP_ENC (encoder);
   gint64 no_progress_deadline =
-      g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+      g_get_monotonic_time () + MPP_ENC_LIVE_NO_PROGRESS_US;
 
   while (self->frames || GST_MPP_ENC_PENDING (encoder)) {
     gboolean progress = FALSE;
 
     while (gst_mpp_enc_send_frame_locked (encoder))
       progress = TRUE;
+    if (self->task_ret != GST_FLOW_OK)
+      return FALSE;
     while (gst_mpp_enc_poll_packet_locked (encoder))
       progress = TRUE;
 
@@ -1817,13 +2055,13 @@ gst_mpp_enc_drain_resolution_boundary (GstVideoEncoder * encoder)
 
     if (progress) {
       no_progress_deadline =
-          g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+          g_get_monotonic_time () + MPP_ENC_LIVE_NO_PROGRESS_US;
       continue;
     }
 
     if (g_get_monotonic_time () >= no_progress_deadline) {
       GST_ERROR_OBJECT (self,
-          "resolution drain timed out with %d pending and %u unsubmitted frames",
+          "geometry drain timed out with %d pending and %u unsubmitted frames",
           GST_MPP_ENC_PENDING (encoder), g_list_length (self->frames));
       return FALSE;
     }
@@ -1864,7 +2102,6 @@ gst_mpp_enc_apply_pending_resolution (GstVideoEncoder * encoder)
     return TRUE;
   }
 
-  self->res_dirty = FALSE;
   input_state = self->input_state;
   rotation = self->rotation;
   prop_width = self->width;
@@ -1875,12 +2112,8 @@ gst_mpp_enc_apply_pending_resolution (GstVideoEncoder * encoder)
   /* Every queued frame was converted against the current geometry, but the
    * send path copies dimensions from the shared mpp_frame template. Finish all
    * queued and MPP-owned work before changing that template or output caps. */
-  if (!gst_mpp_enc_drain_resolution_boundary (encoder)) {
-    GST_MPP_ENC_PROP_LOCK (encoder);
-    self->res_dirty = TRUE;
-    GST_MPP_ENC_PROP_UNLOCK (encoder);
+  if (!gst_mpp_enc_drain_geometry (encoder))
     return FALSE;
-  }
 
   GST_MPP_ENC_PROP_LOCK (encoder);
   /* New geometry invalidates the automatic bitrate derived from the old one. */
@@ -1943,12 +2176,20 @@ gst_mpp_enc_apply_pending_resolution (GstVideoEncoder * encoder)
   if (!gst_mpp_enc_apply_strides (encoder, hstride, vstride))
     return FALSE;
 
+  /* Commit prep and the new codec level together, before the first put.
+   * The codec also publishes matching caps and updates latency. */
+  if (self->apply_codec_properties) {
+    if (!self->apply_codec_properties (encoder))
+      return FALSE;
+    goto applied;
+  }
+
   if (self->cfg_error) {
     GST_ERROR_OBJECT (self, "refusing to apply a config MPP partly rejected");
     return FALSE;
   }
 
-  if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg))
+  if (!gst_mpp_enc_commit_settings (self))
     return FALSE;
 
   gst_mpp_enc_update_latency (encoder, GST_VIDEO_INFO_FPS_N (info),
@@ -1965,6 +2206,11 @@ gst_mpp_enc_apply_pending_resolution (GstVideoEncoder * encoder)
       return FALSE;
   }
 
+applied:
+  GST_MPP_ENC_PROP_LOCK (encoder);
+  if (self->width == prop_width && self->height == prop_height)
+    self->res_dirty = FALSE;
+  GST_MPP_ENC_PROP_UNLOCK (encoder);
   return TRUE;
 }
 
@@ -2106,10 +2352,22 @@ gst_mpp_enc_convert (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
 
   strides_changed = src_hstride != GST_MPP_VIDEO_INFO_HSTRIDE (&self->info) ||
       src_vstride != GST_MPP_VIDEO_INFO_VSTRIDE (&self->info);
-  gst_mpp_enc_apply_strides (encoder, src_hstride, src_vstride);
   if (strides_changed) {
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_CFG, self->mpp_cfg))
+    /* Queued pictures borrow the shared frame template at submission. */
+    if (!gst_mpp_enc_drain_geometry (encoder) || self->cfg_error ||
+        !gst_mpp_enc_cfg_set_s32 (self, "prep:hor_stride", src_hstride) ||
+        !gst_mpp_enc_cfg_set_s32 (self, "prep:ver_stride", src_vstride))
       goto err;
+    if (!gst_mpp_enc_commit_settings (self)) {
+      gst_mpp_enc_cfg_set_s32 (self, "prep:hor_stride",
+          GST_MPP_VIDEO_INFO_HSTRIDE (&self->info));
+      gst_mpp_enc_cfg_set_s32 (self, "prep:ver_stride",
+          GST_MPP_VIDEO_INFO_VSTRIDE (&self->info));
+      goto err;
+    }
+    self->info = dst_info;
+    mpp_frame_set_hor_stride (self->mpp_frame, src_hstride);
+    mpp_frame_set_ver_stride (self->mpp_frame, src_vstride);
     gst_mpp_enc_update_latency (encoder, GST_VIDEO_INFO_FPS_N (&self->info),
         GST_VIDEO_INFO_FPS_D (&self->info));
   }
@@ -2247,6 +2505,16 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   if (!self->frames)
     return FALSE;
 
+  /* At low frame rates a late packet can report failure before MPP gets
+   * another picture. Above 25 fps MPP already holds the next ones.
+   * Never wait for output if nothing was submitted. */
+  if (!GST_MPP_ENC_FLUSHING (encoder) &&
+      (self->mpp_type == MPP_VIDEO_CodingAVC ||
+          self->mpp_type == MPP_VIDEO_CodingHEVC) &&
+      g_get_monotonic_time () - self->last_progress > MPP_ENC_SUBMIT_PAUSE_US &&
+      GST_MPP_ENC_PENDING (encoder) > (gint) g_list_length (self->frames))
+    return FALSE;
+
   if (mpp_frame_init (&mframe))
     return FALSE;
 
@@ -2264,17 +2532,29 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
   if (keyframe) {
     GST_INFO_OBJECT (self, "forcing keyframe");
 
-    if (self->mpi->control (self->mpp_ctx, MPP_ENC_SET_IDR_FRAME, NULL))
+    if (gst_mpp_enc_control (self, MPP_ENC_SET_IDR_FRAME, NULL))
       GST_WARNING_OBJECT (self, "failed to set keyframe request");
     else
       g_atomic_int_set (&self->force_idr_pending, FALSE);
+
+    /* The stall is already on the bus. Another MPP failure must not follow. */
+    if (self->task_ret != GST_FLOW_OK) {
+      gst_video_codec_frame_unref (frame);
+      mpp_frame_deinit (&mframe);
+      return FALSE;
+    }
   }
 
   /* HACK: Get the converted input buffer from frame->output_buffer */
   mem = gst_buffer_peek_memory (frame->output_buffer, 0);
   mbuf = gst_mpp_mpp_buffer_from_gst_memory (mem);
   mpp_frame_set_buffer (mframe, mbuf);
+  /* MPP copies this to the packet. Output times come from the codec frame. */
+  mpp_frame_set_pts (mframe, (gintptr) mframe);
 
+  /* Properties may change again before this picture comes back. */
+  gst_video_codec_frame_set_user_data (frame,
+      GINT_TO_POINTER (self->applied_may_drop), NULL);
   gst_video_codec_frame_unref (frame);
 
   ret = self->mpi->encode_put_frame (self->mpp_ctx, mframe);
@@ -2284,7 +2564,9 @@ gst_mpp_enc_send_frame_locked (GstVideoEncoder * encoder)
     return FALSE;
   }
 
+  self->submitted = g_list_prepend (self->submitted, mframe);
   GST_DEBUG_OBJECT (self, "encoding frame %d", frame_number);
+  self->last_progress = g_get_monotonic_time ();
   self->frames = g_list_delete_link (self->frames, self->frames);
   return TRUE;
 }
@@ -2296,19 +2578,17 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   GstVideoCodecFrame *frame;
   GstBuffer *buffer;
   GstMemory *mem;
-  MppFrame mframe;
   MppPacket mpkt;
   MppMeta meta;
   MppBuffer mbuf;
   RK_S32 output_intra;
   gint pkt_size;
   gboolean zero_copy_pkt;
-  MppEncHeaderMode header_mode;
+  gboolean failed = FALSE;
   MPP_RET ret;
 
   GST_MPP_ENC_PROP_LOCK (encoder);
   zero_copy_pkt = self->zero_copy_pkt;
-  header_mode = self->header_mode;
   GST_MPP_ENC_PROP_UNLOCK (encoder);
 
   mpkt = NULL;
@@ -2320,10 +2600,8 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   if (!mpkt)
     return FALSE;
 
-  /* Deinit input frame */
+  gst_mpp_enc_release_input (self, mpkt);
   meta = mpp_packet_get_meta (mpkt);
-  if (!mpp_meta_get_frame (meta, KEY_INPUT_FRAME, &mframe))
-    mpp_frame_deinit (&mframe);
 
   /* MPP reports whether it coded this output as an intra/IDR picture here. */
   if (mpp_meta_get_s32 (meta, KEY_OUTPUT_INTRA, &output_intra))
@@ -2344,15 +2622,16 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
     goto drop;
 
   pkt_size = mpp_packet_get_length (mpkt);
+  /* An encode failure and a deliberate drop both return zero bytes. */
+  if (pkt_size == 0) {
+    failed = (self->mpp_type == MPP_VIDEO_CodingAVC ||
+        self->mpp_type == MPP_VIDEO_CodingHEVC) &&
+        !gst_video_codec_frame_get_user_data (frame);
+    goto drop;
+  }
   mbuf = mpp_packet_get_buffer (mpkt);
-  if (!mbuf)
+  if (!mbuf || pkt_size < 0)
     goto error;
-
-  /* An MPP rate-controller drop still returns a packet, with its buffer
-   * attached and zero length. Wrapping that in a GstBuffer feeds an empty
-   * access unit to the muxer instead of reporting the frame as dropped. */
-  if (pkt_size <= 0)
-    goto rc_drop;
 
   if (zero_copy_pkt) {
     buffer = gst_buffer_new ();
@@ -2388,7 +2667,7 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   else
     GST_VIDEO_CODEC_FRAME_UNSET_SYNC_POINT (frame);
 
-  if (output_intra && header_mode == MPP_ENC_HEADER_MODE_EACH_IDR)
+  if (output_intra && self->applied_header == MPP_ENC_HEADER_MODE_EACH_IDR)
     GST_BUFFER_FLAG_SET (frame->output_buffer, GST_BUFFER_FLAG_HEADER);
 
   /* MPP's IP-only encoder has no reorder queue: presentation and decode order
@@ -2399,20 +2678,28 @@ gst_mpp_enc_poll_packet_locked (GstVideoEncoder * encoder)
   GST_DEBUG_OBJECT (self, "finish frame ts=%" GST_TIME_FORMAT,
       GST_TIME_ARGS (frame->pts));
 
-  self->task_ret = gst_video_encoder_finish_frame (encoder, frame);
+  g_atomic_int_set (&self->task_ret, gst_video_encoder_finish_frame (encoder,
+          frame));
 
 out:
+  /* finish_frame may have blocked in the downstream peer. */
+  self->last_progress = g_get_monotonic_time ();
   mpp_packet_deinit (&mpkt);
+  if (failed && gst_mpp_enc_check_input (encoder) == GST_FLOW_OK) {
+    if (gst_mpp_enc_handle_runtime_error (encoder, "empty packet",
+            MPP_ERR_VPUHW))
+      g_atomic_int_set (&self->force_idr_pending, TRUE);
+    return FALSE;
+  }
   return TRUE;
 error:
   GST_WARNING_OBJECT (self, "can't process this frame");
   goto drop;
-rc_drop:
-  GST_DEBUG_OBJECT (self, "rate controller dropped this frame");
 drop:
   GST_DEBUG_OBJECT (self, "drop frame");
   gst_buffer_replace (&frame->output_buffer, NULL);
-  self->task_ret = gst_video_encoder_finish_frame (encoder, frame);
+  g_atomic_int_set (&self->task_ret, gst_video_encoder_finish_frame (encoder,
+          frame));
   goto out;
 }
 
@@ -2429,43 +2716,88 @@ gst_mpp_enc_loop (GstVideoEncoder * encoder)
 
   if (GST_MPP_ENC_FLUSHING (encoder) && !GST_MPP_ENC_PENDING (encoder)) {
     GST_INFO_OBJECT (self, "flushing");
-    self->task_ret = GST_FLOW_FLUSHING;
+    g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
     goto out;
   }
 
+  /* A synchronous geometry drain may have lost the context while this
+   * task was waiting for the stream lock. */
+  if (self->task_ret != GST_FLOW_OK)
+    goto out;
+
   /* Try sending ready frames to MPP (non-block) */
   while (gst_mpp_enc_send_frame_locked (encoder));
+  if (self->task_ret != GST_FLOW_OK)
+    goto out;
 
   /* Try polling encoded packets from MPP (1ms timeout) */
   while (gst_mpp_enc_poll_packet_locked (encoder))
     packet_progress = TRUE;
+  if (self->task_ret != GST_FLOW_OK)
+    goto out;
 
   /* A wedged hardware job produces no packet and no MPP error other than a
    * timeout, so this is the only place the loop can learn the encoder is
    * faulting rather than merely idle. */
   gst_mpp_enc_poll_kernel_faults (encoder);
+  if (self->task_ret != GST_FLOW_OK)
+    goto out;
+
+  if (!GST_MPP_ENC_FLUSHING (encoder) &&
+      self->admitted_generation == g_atomic_int_get (&self->flush_generation) &&
+      GST_MPP_ENC_PENDING (encoder) &&
+      g_get_monotonic_time () - self->last_progress >=
+      MPP_ENC_LIVE_NO_PROGRESS_US)
+    goto stalled;
 
   if (GST_MPP_ENC_FLUSHING (encoder) && GST_MPP_ENC_PENDING (encoder) &&
       !packet_progress) {
-    gint64 deadline = g_get_monotonic_time () + MPP_ENC_DRAIN_NO_PROGRESS_US;
+    gboolean wait_for_output = self->drain_limit == MPP_ENC_LIVE_NO_PROGRESS_US;
+
+    /* Only the send attempt above can distinguish a queued final picture
+     * from refused input. Polling alone cannot submit it. */
+    if (GST_MPP_ENC_PENDING (encoder) == (gint) g_list_length (self->frames)) {
+      g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
+      goto out;
+    }
+
     do {
       g_usleep (1000);
       packet_progress = gst_mpp_enc_poll_packet_locked (encoder);
-    } while (!packet_progress && g_get_monotonic_time () < deadline);
+      if (wait_for_output && self->admitted_generation !=
+          g_atomic_int_get (&self->flush_generation)) {
+        wait_for_output = FALSE;
+        break;
+      }
+    } while (!packet_progress
+        && g_get_monotonic_time () < self->drain_deadline);
 
     if (!packet_progress) {
+      if (wait_for_output)
+        goto stalled;
       GST_WARNING_OBJECT (self,
           "pausing encoder drain with %d pending frames after no output progress",
           GST_MPP_ENC_PENDING (encoder));
-      self->task_ret = GST_FLOW_FLUSHING;
+      g_atomic_int_set (&self->task_ret, GST_FLOW_FLUSHING);
     }
   }
+  if (packet_progress && self->draining)
+    self->drain_deadline = g_get_monotonic_time () + self->drain_limit;
+  goto out;
+
+stalled:
+  /* Reset can itself block indefinitely on a silent context. */
+  g_atomic_int_set (&self->task_ret, GST_FLOW_ERROR);
+  GST_ELEMENT_ERROR (self, STREAM, ENCODE,
+      ("encoder returned nothing for 2 s"),
+      ("%d pictures pending", GST_MPP_ENC_PENDING (encoder)));
 
 out:
   if (self->task_ret != GST_FLOW_OK) {
     GST_DEBUG_OBJECT (self, "leaving output thread: %s",
         gst_flow_get_name (self->task_ret));
 
+    GST_MPP_ENC_BROADCAST (encoder);
     gst_pad_pause_task (encoder->srcpad);
   }
 
@@ -2484,19 +2816,49 @@ gst_mpp_enc_get_max_pending (GstVideoEncoder * encoder)
   return max_pending;
 }
 
+/* Called under the stream lock, before applying properties or taking mutex. */
+GstFlowReturn
+gst_mpp_enc_check_input (GstVideoEncoder * encoder)
+{
+  GstMppEnc *self = GST_MPP_ENC (encoder);
+  gboolean cancelled;
+
+  GST_OBJECT_LOCK (encoder->sinkpad);
+  cancelled = GST_PAD_IS_FLUSHING (encoder->sinkpad);
+  GST_OBJECT_UNLOCK (encoder->sinkpad);
+
+  /* FLUSH_STOP clears the pad flag before the serialized flush callback
+   * can run. Only that callback can admit the next generation. */
+  if (cancelled || GST_MPP_ENC_FLUSHING (encoder) ||
+      self->admitted_generation != g_atomic_int_get (&self->flush_generation))
+    return GST_FLOW_FLUSHING;
+
+  return self->mpi ? self->task_ret : GST_FLOW_ERROR;
+}
+
 static GstFlowReturn
 gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
 {
   GstMppEnc *self = GST_MPP_ENC (encoder);
   GstBuffer *buffer;
-  GstFlowReturn ret = GST_FLOW_OK;
+  gint generation = self->admitted_generation;
+  GstFlowReturn ret = gst_mpp_enc_check_input (encoder);
 
   GST_DEBUG_OBJECT (self, "handling frame %d", frame->system_frame_number);
 
   GST_MPP_ENC_LOCK (encoder);
 
-  if (G_UNLIKELY (GST_MPP_ENC_FLUSHING (encoder)))
+  if (GST_MPP_ENC_FLUSHING (encoder) ||
+      generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
+
+  if (ret != GST_FLOW_OK)
+    goto drop;
+
+  if (self->task_ret != GST_FLOW_OK) {
+    ret = self->task_ret;
+    goto drop;
+  }
 
   if (G_UNLIKELY (!GST_MPP_ENC_TASK_STARTED (encoder))) {
     GST_DEBUG_OBJECT (self, "starting encoding thread");
@@ -2523,13 +2885,22 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
     GST_MPP_ENC_WAIT (encoder,
         GST_MPP_ENC_PENDING (encoder) <
         (gint) gst_mpp_enc_get_max_pending (encoder) ||
-        GST_MPP_ENC_FLUSHING (encoder));
+        g_atomic_int_get (&self->task_ret) != GST_FLOW_OK ||
+        GST_MPP_ENC_FLUSHING (encoder) ||
+        generation != g_atomic_int_get (&self->flush_generation));
     GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
   }
 
-  if (G_UNLIKELY (GST_MPP_ENC_FLUSHING (encoder)))
+  if (GST_MPP_ENC_FLUSHING (encoder) ||
+      generation != g_atomic_int_get (&self->flush_generation))
     goto flushing;
 
+  if (self->task_ret != GST_FLOW_OK) {
+    ret = self->task_ret;
+    goto drop;
+  }
+  if (!GST_MPP_ENC_PENDING (encoder))
+    self->last_progress = g_get_monotonic_time ();
   g_atomic_int_inc (&self->pending_frames);
   self->frames =
       g_list_append (self->frames,
@@ -2544,15 +2915,17 @@ gst_mpp_enc_handle_frame (GstVideoEncoder * encoder, GstVideoCodecFrame * frame)
   return self->task_ret;
 
 flushing:
-  GST_WARNING_OBJECT (self, "flushing");
+  GST_DEBUG_OBJECT (self, "flushing");
   ret = GST_FLOW_FLUSHING;
   goto drop;
 not_negotiated:
   GST_ERROR_OBJECT (self, "not negotiated");
-  ret = GST_FLOW_NOT_NEGOTIATED;
+  ret =
+      self->task_ret == GST_FLOW_OK ? GST_FLOW_NOT_NEGOTIATED : self->task_ret;
   goto drop;
 drop:
-  GST_WARNING_OBJECT (self, "can't handle this frame");
+  /* Until submission, output_buffer holds converted pixels, not a packet. */
+  gst_buffer_replace (&frame->output_buffer, NULL);
   gst_video_encoder_finish_frame (encoder, frame);
 
   GST_MPP_ENC_UNLOCK (encoder);
@@ -2588,6 +2961,11 @@ gst_mpp_enc_change_state (GstElement * element, GstStateChange transition)
 static gboolean
 gst_mpp_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
 {
+  /* FLUSH_STOP needs the sink stream lock held by a blocked producer. */
+  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START) {
+    g_atomic_int_inc (&GST_MPP_ENC (encoder)->flush_generation);
+    GST_MPP_ENC_BROADCAST (encoder);
+  }
   if (gst_video_event_is_force_key_unit (event))
     g_atomic_int_set (&GST_MPP_ENC (encoder)->force_idr_pending, TRUE);
   return GST_VIDEO_ENCODER_CLASS (parent_class)->sink_event (encoder, event);
@@ -2606,6 +2984,8 @@ gst_mpp_enc_finalize (GObject * object)
 {
   GstMppEnc *self = GST_MPP_ENC (object);
 
+  g_cond_clear (&self->event_cond);
+  g_mutex_clear (&self->event_mutex);
   g_mutex_clear (&self->prop_mutex);
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
@@ -2613,6 +2993,8 @@ gst_mpp_enc_finalize (GObject * object)
 static void
 gst_mpp_enc_init (GstMppEnc * self)
 {
+  g_mutex_init (&self->event_mutex);
+  g_cond_init (&self->event_cond);
   g_mutex_init (&self->prop_mutex);
   gst_mpp_conversion_stats_attach (G_OBJECT (self));
 

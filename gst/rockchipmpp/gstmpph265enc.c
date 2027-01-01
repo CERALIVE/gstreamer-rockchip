@@ -240,16 +240,11 @@ static guint
 gst_mpp_h265_enc_required_level_index (gint tier,
     const GstMppEncRateInfo * rate, gboolean * conforming)
 {
-  guint64 luma_ps;
-  guint64 luma_ticks;
+  /* The SPS crops the visible picture from whole 8-sample coding blocks. */
+  guint64 width = GST_ROUND_UP_8 ((guint64) rate->width);
+  guint64 height = GST_ROUND_UP_8 ((guint64) rate->height);
+  guint64 luma_ps = width * height;
   guint i;
-
-  luma_ps = (guint64) rate->width * rate->height;
-
-  /* Cross-multiplied for the same reason as the H.264 macroblock rate: the
-   * exact sample rate is a rational, and rounding it hides violations narrower
-   * than one frame per second. */
-  luma_ticks = luma_ps * (guint64) rate->fps_n;
 
   *conforming = TRUE;
 
@@ -259,9 +254,11 @@ gst_mpp_h265_enc_required_level_index (gint tier,
 
     if (tier && max_br == G_MAXUINT)
       continue;
-    if (luma_ps > (guint64) limits->max_luma_ps)
+    if (luma_ps > limits->max_luma_ps || width * width > 8 * limits->max_luma_ps
+        || height * height > 8 * limits->max_luma_ps)
       continue;
-    if (luma_ticks > limits->max_luma_sr * (guint64) rate->fps_d)
+    /* Bound the area before cross-multiplying the exact sample rate. */
+    if (luma_ps * rate->fps_n > limits->max_luma_sr * rate->fps_d)
       continue;
     if (rate->bitrate && (guint64) rate->bitrate >
         (guint64) max_br * GST_MPP_H265_CPB_BR_VCL_FACTOR)
@@ -654,11 +651,11 @@ gst_mpp_h265_enc_handle_frame (GstVideoEncoder * encoder,
 {
   GstVideoEncoderClass *pclass = GST_VIDEO_ENCODER_CLASS (parent_class);
 
-  if (G_UNLIKELY (g_atomic_int_get (&GST_MPP_ENC (encoder)->flushing)))
+  if (G_UNLIKELY (gst_mpp_enc_check_input (encoder) != GST_FLOW_OK))
     return pclass->handle_frame (encoder, frame);
 
-  if (G_UNLIKELY (!gst_mpp_h265_enc_apply_properties (encoder))) {
-    gst_video_codec_frame_unref (frame);
+  if (G_UNLIKELY (!gst_mpp_enc_apply_before_frame (encoder))) {
+    gst_video_encoder_finish_frame (encoder, frame);
     return GST_FLOW_NOT_NEGOTIATED;
   }
 
@@ -669,6 +666,7 @@ static void
 gst_mpp_h265_enc_init (GstMppH265Enc * self)
 {
   self->parent.mpp_type = MPP_VIDEO_CodingHEVC;
+  self->parent.apply_codec_properties = gst_mpp_h265_enc_apply_properties;
 
   self->qp_init = DEFAULT_PROP_QP_INIT;
   self->qp_min = DEFAULT_PROP_QP_MIN;

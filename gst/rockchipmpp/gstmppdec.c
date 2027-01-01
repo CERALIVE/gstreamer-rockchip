@@ -37,7 +37,16 @@
 GST_DEBUG_CATEGORY (GST_CAT_DEFAULT);
 
 #define parent_class gst_mpp_dec_parent_class
-G_DEFINE_ABSTRACT_TYPE (GstMppDec, gst_mpp_dec, GST_TYPE_VIDEO_DECODER);
+typedef struct
+{
+  guint decoder_errors;
+  guint discards;
+  guint missing_buffers;
+  guint unmatched_timestamps;
+} GstMppDecPrivate;
+
+G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (GstMppDec, gst_mpp_dec,
+    GST_TYPE_VIDEO_DECODER);
 
 #define GST_MPP_DEC_GET_CLASS(obj) (G_TYPE_INSTANCE_GET_CLASS ((obj), \
     GST_TYPE_MPP_DEC, GstMppDecClass))
@@ -223,27 +232,141 @@ gst_mpp_dec_get_property (GObject * object,
   }
 }
 
+static gboolean
+gst_mpp_dec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  /* FLUSH_STOP is serialized behind the very packet we need to cancel. */
+  if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_START)
+    g_atomic_int_inc (&self->reset_generation);
+  return GST_VIDEO_DECODER_CLASS (parent_class)->sink_event (decoder, event);
+}
+
+/* The pad marks FLUSH_START before sink_event increments reset_generation.
+ * Check it after taking the snapshot to catch a flush already in progress. */
+gboolean
+gst_mpp_dec_sink_flushing (GstVideoDecoder * decoder)
+{
+  GstPad *pad = GST_VIDEO_DECODER_SINK_PAD (decoder);
+  gboolean flushing;
+
+  GST_OBJECT_LOCK (pad);
+  flushing = GST_PAD_IS_FLUSHING (pad);
+  GST_OBJECT_UNLOCK (pad);
+  return flushing;
+}
+
+/* Ends the output task on a hard MPP error, unless a flush or stop explains it.
+ * The generation is the one read before the failed call. */
+void
+gst_mpp_dec_output_failed (GstVideoDecoder * decoder, gint generation,
+    MPP_RET ret)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  if (generation == g_atomic_int_get (&self->reset_generation) &&
+      !gst_mpp_dec_sink_flushing (decoder) &&
+      (!g_atomic_int_get (&self->flushing) || self->draining)) {
+    if (self->task_ret == GST_FLOW_OK && !self->drain_error_posted)
+      GST_ELEMENT_ERROR (self, STREAM, DECODE,
+          ("Failed to get decoder output"), ("MPP result %d", ret));
+    self->task_ret = GST_FLOW_ERROR;
+    gst_pad_pause_task (decoder->srcpad);
+  }
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+}
+
+static gboolean
+gst_mpp_dec_stalled (GstMppDec * self, gint * previous, gint64 * since)
+{
+  gint64 now = g_get_monotonic_time ();
+  gint current = g_atomic_int_get (&self->output_generation);
+
+  /* Also notice a downstream push that began and ended between retries. */
+  if ((current & 1) || current != *previous || !*since) {
+    *previous = current;
+    *since = now;
+  }
+  return now - *since >= 2 * G_USEC_PER_SEC;
+}
+
+gboolean
+gst_mpp_dec_drain_stalled (GstMppDec * self)
+{
+  /* Accepting the EOS packet is not progress on the output side. */
+  return gst_mpp_dec_stalled (self, &self->drain_output_generation,
+      &self->drain_since);
+}
+
+/* Tells the application that the drain failed. Call it before MPP reset, which
+ * may never return on a stuck decoder. After a flush, or once the output task
+ * has ended by itself, there is no decoder failure to report. */
+GstFlowReturn
+gst_mpp_dec_drain_failed (GstVideoDecoder * decoder, const gchar * reason)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+  GstFlowReturn result = GST_FLOW_OK;
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  if (self->drain_generation != g_atomic_int_get (&self->reset_generation) ||
+      gst_mpp_dec_sink_flushing (decoder)) {
+    result = GST_FLOW_FLUSHING;
+  } else if (self->task_ret == GST_FLOW_OK) {
+    self->drain_error_posted = TRUE;
+    GST_ELEMENT_ERROR (self, STREAM, DECODE,
+        ("Decoder could not finish its remaining pictures"), ("%s", reason));
+    result = GST_FLOW_ERROR;
+  }
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  return result;
+}
+
 static GstFlowReturn
 gst_mpp_dec_stop_task (GstVideoDecoder * decoder, gboolean drain)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstFlowReturn shutdown_result = GST_FLOW_OK;
+  GstMppDec *self = GST_MPP_DEC (decoder);
 
   if (!GST_MPP_DEC_TASK_STARTED (decoder))
     return shutdown_result;
 
+  self->drain_generation = g_atomic_int_get (&self->reset_generation);
+  self->drain_since = 0;
+  if (drain && gst_mpp_dec_sink_flushing (decoder)) {
+    drain = FALSE;
+    shutdown_result = GST_FLOW_FLUSHING;
+  }
   GST_DEBUG_OBJECT (decoder, "stopping decoding thread");
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
   if (klass->shutdown && klass->shutdown (decoder, drain, &shutdown_result)) {
-    /* Wait for task thread to pause */
+    /* Flush may remove the marker without ever signalling this task. */
     GstTask *task = decoder->srcpad->task;
+    gboolean stalled = FALSE;
+
     if (task) {
       GST_OBJECT_LOCK (task);
-      while (GST_TASK_STATE (task) == GST_TASK_STARTED)
-        GST_TASK_WAIT (task);
+      while (GST_TASK_STATE (task) == GST_TASK_STARTED) {
+        if (self->drain_generation !=
+            g_atomic_int_get (&self->reset_generation)) {
+          shutdown_result = GST_FLOW_FLUSHING;
+          break;
+        }
+        stalled = gst_mpp_dec_drain_stalled (self);
+        if (stalled)
+          break;
+        g_cond_wait_until (GST_TASK_GET_COND (task), GST_OBJECT_GET_LOCK (task),
+            g_get_monotonic_time () + 10000);
+      }
       GST_OBJECT_UNLOCK (task);
     }
+    /* The output task takes the task lock inside the stream lock. */
+    if (stalled)
+      shutdown_result = gst_mpp_dec_drain_failed (decoder,
+          "no output for two seconds");
   }
 
   gst_pad_stop_task (decoder->srcpad);
@@ -297,15 +420,17 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
 
   GST_DEBUG_OBJECT (self, "resetting");
 
-  self->flushing = TRUE;
+  g_atomic_int_set (&self->flushing, TRUE);
   self->draining = drain;
 
   shutdown_result = gst_mpp_dec_stop_task (decoder, drain);
+  if (GST_MPP_DEC_GET_CLASS (decoder)->retire_output)
+    GST_MPP_DEC_GET_CLASS (decoder)->retire_output (decoder);
 
   result = self->task_ret == GST_FLOW_EOS ? GST_FLOW_OK : self->task_ret;
   if (shutdown_result != GST_FLOW_OK)
     result = shutdown_result;
-  self->flushing = final;
+  g_atomic_int_set (&self->flushing, final);
   self->draining = FALSE;
 
   if (self->mpp_frame) {
@@ -316,9 +441,11 @@ gst_mpp_dec_reset (GstVideoDecoder * decoder, gboolean drain, gboolean final)
   if (drain)
     self->mpi->reset (self->mpp_ctx);
   self->task_ret = GST_FLOW_OK;
+  self->drain_error_posted = FALSE;
   self->decoded_frames = 0;
 
-  ready_result = gst_mpp_dec_flush_ready_frames (decoder, drain);
+  ready_result = gst_mpp_dec_flush_ready_frames (decoder,
+      drain && result != GST_FLOW_FLUSHING);
   if (result == GST_FLOW_OK && ready_result != GST_FLOW_OK)
     result = ready_result;
 
@@ -339,9 +466,11 @@ static gboolean
 gst_mpp_dec_start (GstVideoDecoder * decoder)
 {
   GstMppDec *self = GST_MPP_DEC (decoder);
+  GstMppDecPrivate *drops = gst_mpp_dec_get_instance_private (self);
 
   GST_DEBUG_OBJECT (self, "starting");
 
+  memset (drops, 0, sizeof (*drops));
   gst_video_info_init (&self->info);
 
   if (mpp_create (&self->mpp_ctx, &self->mpi))
@@ -357,7 +486,7 @@ gst_mpp_dec_start (GstVideoDecoder * decoder)
 
   self->task_ret = GST_FLOW_OK;
   self->decoded_frames = 0;
-  self->flushing = FALSE;
+  g_atomic_int_set (&self->flushing, FALSE);
   g_atomic_int_set (&self->reset_generation, 0);
 
   /* Prefer using MPP PTS */
@@ -372,16 +501,19 @@ gst_mpp_dec_start (GstVideoDecoder * decoder)
   return TRUE;
 }
 
-static void
+static gboolean
 gst_mpp_dec_clear_allocator (GstVideoDecoder * decoder)
 {
   GstMppDec *self = GST_MPP_DEC (decoder);
   if (self->allocator) {
+    if (self->mpi->control (self->mpp_ctx, MPP_DEC_SET_EXT_BUF_GROUP, NULL)) {
+      GST_ERROR_OBJECT (self, "failed to detach decoder buffer group");
+      return FALSE;
+    }
     gst_mpp_allocator_set_cacheable (self->allocator, FALSE);
-    gst_object_unref (self->allocator);
-    self->allocator = NULL;
-    self->mpi->control (self->mpp_ctx, MPP_DEC_SET_EXT_BUF_GROUP, NULL);
+    gst_clear_object (&self->allocator);
   }
+  return TRUE;
 }
 
 static gboolean
@@ -410,6 +542,8 @@ gst_mpp_dec_stop (GstVideoDecoder * decoder)
   }
 
   mpp_destroy (self->mpp_ctx);
+  /* A refused detach keeps the group alive until context destruction. */
+  gst_clear_object (&self->allocator);
 
   if (self->last_frame) {
     gst_video_codec_frame_unref (self->last_frame);
@@ -445,7 +579,8 @@ gst_mpp_dec_finish (GstVideoDecoder * decoder)
   ret = gst_mpp_dec_reset (decoder, TRUE, FALSE);
 
   /* No need to caching buffers after finished */
-  gst_mpp_dec_clear_allocator (decoder);
+  if (!gst_mpp_dec_clear_allocator (decoder) && ret == GST_FLOW_OK)
+    ret = GST_FLOW_ERROR;
 
   return ret;
 }
@@ -640,10 +775,12 @@ gst_mpp_dec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     if (gst_caps_is_strictly_equal (self->input_state->caps, state->caps))
       return TRUE;
 
-    gst_mpp_dec_reset (decoder, TRUE, FALSE);
+    if (gst_mpp_dec_reset (decoder, TRUE, FALSE) != GST_FLOW_OK)
+      return FALSE;
 
     /* Clear cached buffers when format info changed */
-    gst_mpp_dec_clear_allocator (decoder);
+    if (!gst_mpp_dec_clear_allocator (decoder))
+      return FALSE;
 
     gst_video_codec_state_unref (self->input_state);
     self->input_state = NULL;
@@ -730,6 +867,7 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   if (afbc) {
     if (!self->fbc) {
       GST_ERROR_OBJECT (self, "AFBC not supported");
+      gst_video_codec_state_unref (output_state);
       return FALSE;
     }
 
@@ -741,6 +879,7 @@ gst_mpp_dec_update_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
   } else if (rfbc) {
     if (!self->fbc) {
       GST_ERROR_OBJECT (self, "RFBC not supported");
+      gst_video_codec_state_unref (output_state);
       return FALSE;
     }
 
@@ -833,16 +972,9 @@ gst_mpp_dec_update_simple_video_info (GstVideoDecoder * decoder,
       align, FALSE, FALSE, NULL);
 }
 
-void
-gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
-    gint width, gint height)
+static GstVideoFormat
+gst_mpp_dec_output_format (GstMppDec * self, GstVideoFormat format)
 {
-  GstMppDec *self = GST_MPP_DEC (decoder);
-  GstVideoInfo *info = &self->info;
-
-  if (self->rotation % 180)
-    SWAP (width, height);
-
   /* Figure out output format */
   if (self->format != GST_VIDEO_FORMAT_UNKNOWN)
     /* Use specified format */
@@ -863,8 +995,101 @@ gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
     format = GST_VIDEO_FORMAT_NV12;
 #endif
 
-  gst_mpp_video_info_update_format (info, format,
+  return format;
+}
+
+void
+gst_mpp_dec_fixup_video_info (GstVideoDecoder * decoder, GstVideoFormat format,
+    gint width, gint height)
+{
+  GstMppDec *self = GST_MPP_DEC (decoder);
+
+  if (self->rotation % 180)
+    SWAP (width, height);
+
+  gst_mpp_video_info_update_format (&self->info,
+      gst_mpp_dec_output_format (self, format),
       self->width ? : width, self->height ? : height);
+}
+
+static gboolean
+gst_mpp_dec_needs_conversion (GstMppDec * self, GstVideoFormat src,
+    GstVideoFormat dst, gint width, gint height)
+{
+  return self->rotation || src != dst ||
+      (self->width && self->width != width) ||
+      (self->height && self->height != height) ||
+      self->crop_x || self->crop_y ||
+      (self->crop_w && (gint) self->crop_w != width) ||
+      (self->crop_h && (gint) self->crop_h != height);
+}
+
+gboolean
+gst_mpp_dec_can_use_fbc (GstMppDec * self)
+{
+  /* Only native decoder layouts can pass through. YUV400, for example,
+   * has no Gst format here and would take the NV12 fallback. */
+  static const struct
+  {
+    const gchar *chroma;
+    guint depth;
+    MppFrameFormat format;
+  } layouts[] = {
+    {"4:2:0", 8, MPP_FMT_YUV420SP},
+    {"4:2:0", 10, MPP_FMT_YUV420SP_10BIT},
+    {"4:2:2", 8, MPP_FMT_YUV422SP},
+    {"4:2:2", 10, MPP_FMT_YUV422SP_10BIT},
+    {"4:4:4", 8, MPP_FMT_YUV444SP},
+    /* MPP's HEVC parser uses YUV444SP at both depths. */
+    {"4:4:4", 10, MPP_FMT_YUV444SP},
+  };
+  static const gchar *const fields[] = {
+    "bit-depth-luma", "bit-depth-chroma", "bit-depth"
+  };
+  GstStructure *caps = gst_caps_get_structure (self->input_state->caps, 0);
+  const gchar *chroma = gst_structure_get_string (caps, "chroma-format");
+  gboolean matched = FALSE;
+  guint i, depth = 0;
+
+  for (i = 0; i < G_N_ELEMENTS (fields); i++) {
+    guint value;
+    gint signed_value;
+
+    if (!gst_structure_has_field (caps, fields[i]))
+      continue;
+    if (!gst_structure_get_uint (caps, fields[i], &value)) {
+      if (!gst_structure_get_int (caps, fields[i], &signed_value))
+        return FALSE;
+      value = signed_value;
+    }
+    if (!value || (depth && depth != value))
+      return FALSE;
+    depth = value;
+  }
+
+  /* The control requests NV12. A fixed target needs positive evidence. */
+  if (self->format != GST_VIDEO_FORMAT_UNKNOWN &&
+      (depth != 8 || g_strcmp0 (chroma, "4:2:0")))
+    return FALSE;
+
+  /* With partial caps every possible native layout must pass the same
+   * conversion check as an info change. Zero size allows for resizes. */
+  for (i = 0; i < G_N_ELEMENTS (layouts); i++) {
+    GstVideoFormat src;
+
+    if ((chroma && strcmp (chroma, layouts[i].chroma)) ||
+        (depth && depth != layouts[i].depth))
+      continue;
+    src = gst_mpp_mpp_format_to_gst_format (layouts[i].format);
+    /* Missing headers alone don't imply an unlabeled input is 10-bit. */
+    if (src == GST_VIDEO_FORMAT_UNKNOWN && !depth)
+      continue;
+    if (gst_mpp_dec_needs_conversion (self, src,
+            gst_mpp_dec_output_format (self, src), 0, 0))
+      return FALSE;
+    matched = TRUE;
+  }
+  return matched;
 }
 
 static gboolean
@@ -933,11 +1158,8 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
   dst_width = GST_VIDEO_INFO_WIDTH (info);
   dst_height = GST_VIDEO_INFO_HEIGHT (info);
 
-  if (self->rotation || dst_format != src_format ||
-      dst_width != width || dst_height != height ||
-      self->crop_x != 0 || self->crop_y != 0 ||
-      (self->crop_w != 0 && (gint) self->crop_w != width) ||
-      (self->crop_h != 0 && (gint) self->crop_h != height)) {
+  if (gst_mpp_dec_needs_conversion (self, src_format, dst_format, width,
+          height)) {
     if (afbc || rfbc || offset_x || offset_y) {
       GST_ERROR_OBJECT (self, "unable to convert with FBC or offsets (%d, %d)",
           offset_x, offset_y);
@@ -953,6 +1175,8 @@ gst_mpp_dec_apply_info_change (GstVideoDecoder * decoder, MppFrame mframe)
 
     hstride = 0;
     vstride = 0;
+  } else {
+    self->convert = FALSE;
   }
 
   if (afbc || rfbc) {
@@ -1120,34 +1344,42 @@ gst_mpp_dec_get_frame (GstVideoDecoder * decoder, GstClockTime pts)
     goto out;
   }
 
+  if (GST_CLOCK_TIME_IS_VALID (pts)) {
+    GstClockTime best = 5 * GST_MSECOND;
+
+    for (frame = NULL, l = frames; l; l = l->next) {
+      GstVideoCodecFrame *f = l->data;
+      GstClockTime distance;
+
+      if (!GST_CLOCK_TIME_IS_VALID (f->pts))
+        continue;
+      distance = f->pts > pts ? f->pts - pts : pts - f->pts;
+      if (distance < best) {
+        best = distance;
+        frame = f;
+      }
+    }
+    if (frame) {
+      /* Another nearby input may still have its own picture. */
+      for (l = frames; l; l = l->next) {
+        GstVideoCodecFrame *f = l->data;
+
+        if (f->pts < pts && pts - f->pts >= 5 * GST_MSECOND) {
+          GST_WARNING_OBJECT (self, "discarding out-dated frame (#%d)",
+              f->system_frame_number);
+          gst_video_decoder_release_frame (decoder,
+              gst_video_codec_frame_ref (f));
+        }
+      }
+      goto out;
+    }
+  }
+
   /* MPP outputs frames in display order, so let's find the earliest one */
   for (frame = NULL, l = frames, i = 0; l != NULL; l = l->next, i++) {
     GstVideoCodecFrame *f = l->data;
 
     if (GST_CLOCK_TIME_IS_VALID (f->pts)) {
-      /* Prefer frame with close PTS */
-      if (ABS (GST_CLOCK_DIFF (f->pts, pts)) < 5 * GST_MSECOND) {
-        frame = f;
-
-        GST_DEBUG_OBJECT (self, "using matched frame (#%d)",
-            frame->system_frame_number);
-
-        /* Discard out-dated frames for some broken videos */
-        for (l = frames; l != NULL; l = l->next) {
-          GstVideoCodecFrame *f = l->data;
-
-          if (GST_CLOCK_TIME_IS_VALID (f->pts) && f->pts < frame->pts) {
-            GST_WARNING_OBJECT (self, "discarding out-dated frame (#%d)",
-                f->system_frame_number);
-
-            gst_video_codec_frame_ref (f);
-            gst_video_decoder_release_frame (decoder, f);
-          }
-        }
-
-        goto out;
-      }
-
       /* Filter out future frames */
       if (GST_CLOCK_TIME_IS_VALID (pts) && f->pts > pts)
         continue;
@@ -1413,26 +1645,41 @@ gst_mpp_dec_update_interlace_mode (GstVideoDecoder * decoder,
 }
 
 static void
+gst_mpp_dec_count_drop (GstMppDec * self, const gchar * reason, guint * count)
+{
+  (*count)++;
+  GST_DEBUG_OBJECT (self, "drop picture: %s (count=%u)", reason, *count);
+}
+
+static void
 gst_mpp_dec_loop (GstVideoDecoder * decoder)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstMppDec *self = GST_MPP_DEC (decoder);
+  GstMppDecPrivate *drops = gst_mpp_dec_get_instance_private (self);
   GstVideoCodecFrame *frame;
   GstBuffer *buffer;
   MppFrame mframe;
   int timeout, mode;
 
-  timeout = self->flushing ? MPP_TIMEOUT_NON_BLOCK : MPP_OUTPUT_TIMEOUT_MS;
+  timeout = g_atomic_int_get (&self->flushing) ?
+      MPP_TIMEOUT_NON_BLOCK : MPP_OUTPUT_TIMEOUT_MS;
 
   mframe = klass->poll_mpp_frame (decoder, timeout);
   /* Likely due to timeout */
   if (!mframe)
     return;
 
+  g_atomic_int_inc (&self->output_generation);
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (mpp_frame_get_info_change (mframe)) {
-    self->mpi->control (self->mpp_ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL);
+    if (self->mpi->control (self->mpp_ctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL)) {
+      self->task_ret = GST_FLOW_ERROR;
+      GST_ELEMENT_ERROR (self, STREAM, DECODE,
+          ("Failed to acknowledge decoder size change"), (NULL));
+      goto out;
+    }
     /* A held picture has the old size, and MPP may still read it for the next
      * one (VP9 predicts across sizes). So the new caps wait for that one. */
     if (self->ready_frames)
@@ -1442,23 +1689,34 @@ gst_mpp_dec_loop (GstVideoDecoder * decoder)
     goto info_change;
   }
 
-  if (mpp_frame_get_eos (mframe)) {
-    self->task_ret = gst_mpp_dec_flush_ready_frames (decoder, TRUE);
+  /* EOS can be attached to the last displayable picture. */
+  if (mpp_frame_get_eos (mframe) && !mpp_frame_get_buffer (mframe))
     goto out;
-  }
 
   frame = gst_mpp_dec_get_frame (decoder, mpp_frame_get_pts (mframe));
   if (!frame)
     goto no_frame;
 
-  if (self->flushing && !self->draining)
+  if (g_atomic_int_get (&self->flushing) && !self->draining)
     goto drop;
 
-  if (!mpp_frame_get_buffer (mframe))
-    goto error;
+  if (!mpp_frame_get_buffer (mframe)) {
+    gst_mpp_dec_count_drop (self, "missing buffer", &drops->missing_buffers);
+    goto drop;
+  }
 
-  if (mpp_frame_get_discard (mframe) || mpp_frame_get_errinfo (mframe))
-    goto error;
+  /* Newer MPP can leave both marks set despite MPP_DEC_SET_DISABLE_ERROR.
+   * JPEG uses a separate task path and still rejects marked output. */
+  if (!self->ignore_error || self->mpp_type == MPP_VIDEO_CodingMJPEG) {
+    if (mpp_frame_get_errinfo (mframe)) {
+      gst_mpp_dec_count_drop (self, "decoder error", &drops->decoder_errors);
+      goto drop;
+    }
+    if (mpp_frame_get_discard (mframe)) {
+      gst_mpp_dec_count_drop (self, "discard flag", &drops->discards);
+      goto drop;
+    }
+  }
 
   if (self->info_change_pending || (!self->convert &&
           gst_mpp_frame_info_changed (self->mpp_frame, mframe))
@@ -1544,6 +1802,9 @@ out:
     if (mpp_frame_get_eos (mframe)) {
       GST_INFO_OBJECT (self, "got eos");
       if (self->task_ret == GST_FLOW_OK)
+        self->task_ret = gst_mpp_dec_flush_ready_frames (decoder,
+            !g_atomic_int_get (&self->flushing) || self->draining);
+      if (self->task_ret == GST_FLOW_OK)
         self->task_ret = GST_FLOW_EOS;
     }
 
@@ -1563,12 +1824,14 @@ out:
   }
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  g_atomic_int_inc (&self->output_generation);
   return;
 info_change:
   GST_INFO_OBJECT (self, "video info changed");
   goto out;
 no_frame:
-  GST_WARNING_OBJECT (self, "no matched frame");
+  gst_mpp_dec_count_drop (self, "unmatched timestamp",
+      &drops->unmatched_timestamps);
   goto out;
 error:
   GST_WARNING_OBJECT (self, "can't process this frame");
@@ -1580,14 +1843,25 @@ drop:
 }
 
 static GstFlowReturn
-gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
+gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt,
+    gint generation)
 {
   GstMppDecClass *klass = GST_MPP_DEC_GET_CLASS (decoder);
   GstMppDec *self = GST_MPP_DEC (decoder);
+  gint previous = 0;
+  gint64 since = 0;
 
   while (1) {
-    if (self->task_ret != GST_FLOW_OK)
-      return self->task_ret;
+    GstFlowReturn task_ret;
+
+    GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+    task_ret = self->task_ret;
+    GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+
+    if (generation != g_atomic_int_get (&self->reset_generation))
+      return GST_FLOW_FLUSHING;
+    if (task_ret != GST_FLOW_OK)
+      return task_ret;
 
     switch (klass->send_mpp_packet (decoder, mpkt, MPP_INPUT_TIMEOUT_MS)) {
       case MPP_OK:
@@ -1595,7 +1869,21 @@ gst_mpp_dec_send_mpp_packet_unlocked (GstVideoDecoder * decoder, MppPacket mpkt)
       case MPP_ERR_BUFFER_FULL:
         /* fall-through */
       case MPP_ERR_TIMEOUT:
-        /* Timed out */
+        if (generation != g_atomic_int_get (&self->reset_generation))
+          return GST_FLOW_FLUSHING;
+        if (gst_mpp_dec_stalled (self, &previous, &since)) {
+          /* The source now ends the stream. Its drain must not report the
+           * same stuck decoder again. */
+          GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+          if (self->task_ret == GST_FLOW_OK) {
+            self->task_ret = GST_FLOW_ERROR;
+            GST_ELEMENT_ERROR (self, STREAM, DECODE,
+                ("Decoder refused input for two seconds"), (NULL));
+          }
+          GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+          return GST_FLOW_ERROR;
+        }
+        g_usleep (1000);
         break;
       default:
         /* Unknown error */
@@ -1615,12 +1903,14 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   MppPacket mpkt = NULL;
   gboolean packet_has_buffer = FALSE;
   gboolean parameter_set_only;
+  gint generation = g_atomic_int_get (&self->reset_generation);
 
   GST_MPP_DEC_LOCK (decoder);
 
   GST_DEBUG_OBJECT (self, "handling frame %d", frame->system_frame_number);
 
-  if (G_UNLIKELY (self->flushing))
+  if (G_UNLIKELY (g_atomic_int_get (&self->flushing) ||
+          gst_mpp_dec_sink_flushing (decoder)))
     goto flushing;
 
   if (!self->allocator) {
@@ -1635,6 +1925,11 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
   }
 
   if (G_UNLIKELY (!GST_MPP_DEC_TASK_STARTED (decoder))) {
+    if (self->task_ret != GST_FLOW_OK) {
+      gst_video_decoder_release_frame (decoder, frame);
+      GST_MPP_DEC_UNLOCK (decoder);
+      return self->task_ret;
+    }
     if (klass->startup && !klass->startup (decoder))
       goto not_negotiated;
 
@@ -1663,7 +1958,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
     self->seen_valid_pts = TRUE;
 
   GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
-  ret = gst_mpp_dec_send_mpp_packet_unlocked (decoder, mpkt);
+  ret = gst_mpp_dec_send_mpp_packet_unlocked (decoder, mpkt, generation);
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
 
   if (G_UNLIKELY (ret == GST_FLOW_ERROR))
@@ -1705,7 +2000,7 @@ gst_mpp_dec_handle_frame (GstVideoDecoder * decoder, GstVideoCodecFrame * frame)
 flushing:
   GST_WARNING_OBJECT (self, "flushing");
   ret = GST_FLOW_FLUSHING;
-  goto drop;
+  goto release;
 no_allocator:
   GST_ERROR_OBJECT (self, "failed to create mpp allocator");
   ret = GST_FLOW_ERROR;
@@ -1729,6 +2024,7 @@ drop:
     mpp_packet_deinit (&mpkt);
 
   gst_buffer_unmap (frame->input_buffer, &mapinfo);
+release:
   gst_video_decoder_release_frame (decoder, frame);
 
   GST_MPP_DEC_UNLOCK (decoder);
@@ -1808,6 +2104,7 @@ gst_mpp_dec_class_init (GstMppDecClass * klass)
   decoder_class->start = GST_DEBUG_FUNCPTR (gst_mpp_dec_start);
   decoder_class->stop = GST_DEBUG_FUNCPTR (gst_mpp_dec_stop);
   decoder_class->flush = GST_DEBUG_FUNCPTR (gst_mpp_dec_flush);
+  decoder_class->sink_event = GST_DEBUG_FUNCPTR (gst_mpp_dec_sink_event);
   decoder_class->drain = GST_DEBUG_FUNCPTR (gst_mpp_dec_drain);
   decoder_class->finish = GST_DEBUG_FUNCPTR (gst_mpp_dec_finish);
   decoder_class->set_format = GST_DEBUG_FUNCPTR (gst_mpp_dec_set_format);
