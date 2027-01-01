@@ -1131,6 +1131,15 @@ gst_rga_compositor_drop_hidden (GstVideoAggregator * videoaggregator,
     if (inputs[i].pad)
       gst_object_sync_values (GST_OBJECT (inputs[i].pad), time);
 
+  /* Sync can reorder the pads. Refresh the chosen pair before deciding
+   * visibility, since aggregate_frames won't collect these inputs again. */
+  if (inputs[0].pad && inputs[1].pad) {
+    GST_OBJECT_LOCK (videoaggregator);
+    for (i = 0; i < 2; i++)
+      g_object_get (inputs[i].pad, "zorder", &inputs[i].config.zorder, NULL);
+    GST_OBJECT_UNLOCK (videoaggregator);
+  }
+
   /* Hold both locks, so the two values belong to the same moment. */
   for (i = 0; i < 2; i++)
     if (inputs[i].pad)

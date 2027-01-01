@@ -2747,6 +2747,55 @@ GST_START_TEST (test_repeated_main_leaves_the_queued_picture_alone)
 }
 GST_END_TEST;
 
+static void
+check_timed_zorder (gboolean inset_alone)
+{
+  Scene scene;
+  GstPad *primary;
+  GstControlSource *source = gst_interpolation_control_source_new ();
+  GstTimedValueControlSource *values = GST_TIMED_VALUE_CONTROL_SOURCE (source);
+  guint frame, blend[3];
+
+  scene_init (&scene);
+  g_object_set (scene.element, "inset-alone", inset_alone, NULL);
+  primary = gst_element_get_static_pad (scene.element, "sink_0");
+  g_object_set (source, "mode", GST_INTERPOLATION_MODE_NONE, NULL);
+  fail_unless (gst_timed_value_control_source_set (values, 0, 0));
+  fail_unless (gst_timed_value_control_source_set (values, GST_SECOND, 2));
+  fail_unless (gst_object_add_control_binding (GST_OBJECT (primary),
+          gst_direct_control_binding_new_absolute (GST_OBJECT (primary),
+              "zorder", source)));
+  gst_object_unref (source);
+  gst_object_unref (primary);
+
+  /* At 30 fps the main crosses the inset's default order of 1 on frame 30. */
+  for (frame = 0; frame <= 31; frame++) {
+    push_both (&scene, frame);
+    expect_pair (&scene, frame);
+    if (frame >= 29)
+      blend[frame - 29] =
+          scene.fake.last_composite.transform.usage & IM_ALPHA_BLEND_MASK;
+  }
+  GST_DEBUG ("inset-alone=%d frames 29/30/31 blend=%u/%u/%u", inset_alone,
+      blend[0], blend[1], blend[2]);
+  fail_unless_equals_int (blend[0], IM_ALPHA_BLEND_DST_OVER);
+  fail_unless_equals_int (blend[1], IM_ALPHA_BLEND_SRC_OVER);
+  fail_unless_equals_int (blend[2], IM_ALPHA_BLEND_SRC_OVER);
+  scene_clear (&scene);
+}
+
+GST_START_TEST (test_timed_zorder_with_inset_alone)
+{
+  check_timed_zorder (TRUE);
+}
+GST_END_TEST;
+
+GST_START_TEST (test_timed_zorder_without_inset_alone)
+{
+  check_timed_zorder (FALSE);
+}
+GST_END_TEST;
+
 /* Opacity follows time, not a write. */
 static void
 schedule_alpha (Scene * scene, const gchar * name, gdouble before,
@@ -3343,6 +3392,8 @@ rgacompositor_suite (void)
   tcase_add_test (test_case, test_hidden_inset_is_never_touched);
   tcase_add_test (test_case,
       test_repeated_main_leaves_the_queued_picture_alone);
+  tcase_add_test (test_case, test_timed_zorder_with_inset_alone);
+  tcase_add_test (test_case, test_timed_zorder_without_inset_alone);
   tcase_add_test (test_case, test_timed_reveal_of_the_main_does_not_stall);
   tcase_add_test (test_case, test_timed_return_from_nothing_does_not_stall);
   tcase_add_test (test_case, test_timed_hide_at_start_does_not_flash_the_inset);
