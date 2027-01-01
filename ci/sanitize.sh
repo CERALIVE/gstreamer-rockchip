@@ -36,6 +36,8 @@ run_sanitized_test() {
     if [[ $mode == asan ]]; then sanitizer=ASan; fi
     suite=rgaconvert source=rgaconvert section=element minimum=164 count=3 label=rgaconvert
     loop=test_error_fence_reclaims_quarantine_without_early_release
+  elif [[ $mode == tsan && $name == 'rockchiprga rgacompositor layouts and DMA-BUF aggregation' ]]; then
+    key=rgacompositor suite=rgacompositor source=rgacompositor section=element minimum=65 label=rgacompositor
   elif [[ $mode == tsan && $name == 'rockchipmpp enc-stall' ]]; then
     key=enc-stall suite=enc-stall source=enc-stall section=progress minimum=6 label=enc-stall count=2
   elif [[ $mode != tsan || $name != 'rockchipmpp GstHarness factories and caps' ]]; then
@@ -66,6 +68,9 @@ run_sanitized_test() {
          index($loop) <= $split
       then error("missing or misplaced rgaconvert stop or loop case")
       else [.[:$split], [.[$split]], .[$split+1:]] end
+    elif $suite == "rgacompositor" then
+      # Most compositor children spend a second in TSan at exit.
+      [.[:22], .[22:44], .[44:]]
     elif $suite == "enc-stall" then
       # Separate the idle wait from the slow-peer and reset waits.
       if .[2] != "test_idle_then_temporary_silence" or .[3] != "test_slow_peer_is_not_chip_silence"
@@ -174,6 +179,7 @@ jq -ce --arg mode "$1" '
      ($mode == "asan" and (["rkximage modifier mask", "rkximage aspect ratio"] - map(.name) != [])) or
      ($mode == "tsan" and (map(select(.name == "rockchipmpp GstHarness factories and caps")) | length) != 1) or
      ($mode == "tsan" and (map(select(.name == "rockchipmpp enc-stall")) | length) != 1) or
+     ($mode == "tsan" and (map(select(.name == "rockchiprga rgacompositor layouts and DMA-BUF aggregation")) | length) != 1) or
      (map(select(.name == "rockchiprga rgaconvert negotiation and DMA-BUF transform")) | length) != 1 or
      any(.[]; (.cmd[0] | startswith(env.PWD + "/") | not))
   then error("missing or unexpected C test command") else .[] end

@@ -102,6 +102,61 @@ if [[ ${1:-} == fixture && $fault == rga_* ]]; then
   exit 0
 fi
 
+if [[ ${1:-} == fixture && $fault == comp_* ]]; then
+  if [[ $fault == comp_asan ]]; then
+    [[ $# == 1 && -z ${GST_CHECKS+x} ]] || exit 1
+    echo unfiltered >> dispatched
+    exit 0
+  fi
+  if [[ ${2:-} == --list-tests ]]; then
+    names=(test_{1..65})
+    case "$fault" in
+      comp_extra) names+=(test_new) ;;
+      comp_short) unset 'names[-1]' ;;
+      comp_duplicate) names[64]=test_1 ;;
+      comp_malformed) names[64]='test_*' ;;
+    esac
+    printf 'Test: %s\n' "${names[@]}"
+    echo 'Running suite(s): rgacompositor'
+    echo '100%: Checks: 0, Failures: 0, Errors: 0'
+    if [[ $fault == comp_truncated ]]; then exit 0; fi
+    echo 'Check suite rgacompositor ran in 0.000s (tests failed: 0)'
+    if [[ $fault == comp_list_error ]]; then exit 66; fi
+    exit 0
+  fi
+  [[ -n ${GST_CHECKS:-} ]] || { echo 'unsplit compositor' >&2; exit 124; }
+  printf '%s\n' "$GST_CHECKS" >> dispatched
+  IFS=, read -ra names <<< "$GST_CHECKS"
+  section=element index=0 total=${#names[@]}
+  if [[ ${names[0]} == test_23 ]]; then
+    case "$fault" in
+      comp_missing) unset 'names[-1]' ;;
+      comp_repeat) names[1]=test_23 ;;
+      comp_overlap) names[0]=test_22 ;;
+      comp_reordered) names[0]=test_24; names[1]=test_23 ;;
+      comp_section) section=caps ;;
+      comp_iteration) index=1 ;;
+      comp_total) total=21 ;;
+      comp_no_log|comp_stale) exit 0 ;;
+    esac
+  fi
+  {
+    echo 'Running suite rgacompositor'
+    for name in "${names[@]}"; do
+      echo "../tests/check/rgacompositor.c:123:P:$section:$name:$index: Passed"
+    done
+    echo 'Results for all suites run:'
+    echo "100%: Checks: $total, Failures: 0, Errors: 0"
+  } > "$CK_LOG_FILE_NAME"
+  if [[ $CK_LOG_FILE_NAME == */rgacompositor-2.log ]]; then
+    case "$fault" in
+      comp_late_error) exit 66 ;;
+      comp_timeout) exec tail -f /dev/null ;;
+    esac
+  fi
+  exit 0
+fi
+
 if [[ ${1:-} == fixture ]]; then
   if [[ ${2:-} == --list-tests ]]; then
     printf 'Test: test_%s\n' {1..32}
@@ -179,6 +234,8 @@ check() {
   mkdir "$fault"
   if [[ $fault == stall_* ]]; then name='rockchipmpp enc-stall'; fi
   if [[ $fault == rga_* ]]; then name='rockchiprga rgaconvert negotiation and DMA-BUF transform'; fi
+  if [[ $fault == comp_* ]]; then name='rockchiprga rgacompositor layouts and DMA-BUF aggregation'; fi
+  if [[ $fault == comp_stale ]]; then cp comp_complete/rgacompositor-2.log "$fault/"; fi
   if [[ $fault == rga_stale ]]; then : > "$fault/rgaconvert-2.log"; fi
   if [[ $fault == rga_stale_inventory ]]; then : > "$fault/rgaconvert.executed"; fi
   (cd "$fault" && bash -c '
@@ -259,3 +316,33 @@ diff -u expected rga_asan/dispatched
 check rga_asan_error 65 asan
 check rga_asan_timeout 124 asan
 echo 'ASan rgaconvert scheduling checks passed'
+
+check comp_complete 0
+check comp_extra 0
+{
+  printf 'test_1'; printf ',test_%s' {2..22}
+  printf '\ntest_23'; printf ',test_%s' {24..44}
+  printf '\ntest_45'; printf ',test_%s' {46..65}
+} > expected
+{ cat expected; printf '\n'; } | diff -u - comp_complete/dispatched
+{ cat expected; printf ',test_new\n'; } | diff -u - comp_extra/dispatched
+check comp_asan 0 asan
+echo unfiltered | diff -u - comp_asan/dispatched
+check comp_list_error 66
+for fault in comp_short comp_duplicate comp_malformed comp_truncated; do
+  check "$fault" 1
+  [[ ! -e $fault/dispatched ]]
+done
+[[ ! -e comp_list_error/dispatched ]]
+check comp_stale 1
+head -n1 expected | diff -u - comp_stale/dispatched
+for fault in comp_missing comp_repeat comp_overlap comp_reordered comp_section \
+    comp_iteration comp_total comp_no_log comp_late_error comp_timeout; do
+  case "$fault" in
+    comp_late_error) check "$fault" 66 ;;
+    comp_timeout) check "$fault" 124 ;;
+    *) check "$fault" 1 ;;
+  esac
+  head -n2 expected | diff -u - "$fault/dispatched"
+done
+echo 'TSan rgacompositor scheduling checks passed'
